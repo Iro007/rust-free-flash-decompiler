@@ -43,7 +43,13 @@ pub enum Container {
 impl Container {
     pub(super) fn detect(data: &[u8]) -> Self {
         match data {
-            [0x78, 0x01 | 0x5e | 0x9c | 0xda, ..] => Self::Zlib,
+            [cmf, flags, ..]
+                if cmf & 0x0f == 8
+                    && cmf >> 4 <= 7
+                    && u16::from_be_bytes([*cmf, *flags]).is_multiple_of(31) =>
+            {
+                Self::Zlib
+            }
             [0x1f, 0x8b, 8, ..] => Self::Gzip,
             _ => Self::Raw,
         }
@@ -203,8 +209,7 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
             if container != Container::Raw {
                 let mut decoded = Vec::new();
                 origin.container = container;
-                loop {
-                    let Some(limit) = self.allowance() else { break };
+                while let Some(limit) = self.allowance() {
                     let prior = decoded.len();
                     let cap = (prior + limit).min(self.report.limits.max_movie_bytes);
                     let input = &data[raw_start..];

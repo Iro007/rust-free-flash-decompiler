@@ -121,6 +121,33 @@ fn wrapper_validation_and_limits_are_aggregate() -> Result {
 }
 
 #[test]
+fn zlib_window_sizes_are_not_fixed_to_32k() -> Result {
+    use flate2::{Compression, write::ZlibEncoder};
+    let inner = movie(SwfCompression::None, &[])?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&inner)?;
+    let mut z = encoder.finish()?;
+    for bits in 0..=7 {
+        z[0] = (bits << 4) | 8;
+        z[1] = 31 - ((u16::from(z[0]) << 8) % 31) as u8;
+        let index = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&z])?)?;
+        let report = visit_nested(&index, UnpackLimits::default(), |_, b| {
+            assert_eq!(b, inner);
+            Ok(())
+        })?;
+        assert_eq!(report.movies.len(), 1, "CINFO={bits}");
+        assert_eq!(report.movies[0].container, Container::Zlib);
+        z[1] ^= 1;
+        let invalid = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&z])?)?;
+        assert_eq!(
+            visit_nested(&invalid, UnpackLimits::default(), |_, _| Ok(()))?.attempts,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn gzip_members_share_a_stream_and_leave_a_raw_trailer() -> Result {
     use flate2::{Compression, write::GzEncoder};
     let a = movie(SwfCompression::Zlib, &[])?;
