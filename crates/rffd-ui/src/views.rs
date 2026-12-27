@@ -1,7 +1,7 @@
 use super::{Action, App, Confirm, GOLD, Group, MINT, PANEL, View};
-use crate::document::Document;
+use crate::document::{Document, may_have_scripts};
 use eframe::egui::{self, Align, Layout, RichText, ScrollArea, Sense, TextEdit, Ui};
-use rffd_core::{Replacement, scripts::is_script_tag, tag_code_name};
+use rffd_core::{Replacement, tag_code_name};
 use std::{fmt::Write as _, sync::Arc};
 
 #[derive(Default)]
@@ -205,7 +205,7 @@ impl App {
                         label,
                     );
                     if response.clicked() {
-                        select = Some((index, code));
+                        select = Some((index, View::for_tag(code, data)));
                     }
                     response.on_hover_text(format!(
                         "{}   /   code {code}   /   {}",
@@ -214,10 +214,10 @@ impl App {
                     ));
                 }
             });
-        if let Some((index, code)) = select {
+        if let Some((index, view)) = select {
             self.inspector = Inspector {
                 tag: Some(index),
-                view: View::for_code(code),
+                view,
                 clean: self.inspector.clean,
                 ..Default::default()
             };
@@ -305,7 +305,7 @@ impl App {
         let mut refresh = false;
         ui.horizontal_wrapped(|ui| {
             let view = &mut self.inspector.view;
-            if is_script_tag(code) {
+            if may_have_scripts(code, payload) {
                 refresh |= ui
                     .selectable_value(view, View::Source, "ActionScript")
                     .changed();

@@ -60,6 +60,13 @@ pub enum Group {
     Edited,
 }
 
+pub fn may_have_scripts(code: u16, payload: &[u8]) -> bool {
+    match code {
+        26 | 70 | 94 => payload.first().is_some_and(|b| b & 0x80 != 0),
+        _ => is_script_tag(code),
+    }
+}
+
 impl Group {
     pub fn matches(self, code: u16, changed: bool) -> bool {
         match self {
@@ -107,6 +114,18 @@ impl Group {
                 };
                 self.matches(current, changed)
                     && (index == Some(t.index) || code == Some(current) || names[current as usize])
+                    && (self != Self::Code
+                        || match current {
+                            7 | 26 | 34 | 39 | 70 | 94 => {
+                                editor
+                                    .payload(t.index)
+                                    .is_ok_and(|(_, data)| may_have_scripts(current, data))
+                                    && editor
+                                        .scripts_at(t.index)
+                                        .is_ok_and(|scripts| !scripts.is_empty())
+                            }
+                            _ => true,
+                        })
             })
             .map(|t| t.index as u32)
             .collect()
@@ -123,10 +142,10 @@ pub enum View {
 }
 
 impl View {
-    pub fn for_code(code: u16) -> Self {
+    pub fn for_tag(code: u16, payload: &[u8]) -> Self {
         if Group::Art.matches(code, false) {
             Self::Art
-        } else if is_script_tag(code) {
+        } else if may_have_scripts(code, payload) {
             Self::Source
         } else {
             Self::Hex
@@ -369,6 +388,58 @@ mod tests {
             movie.path.parent(),
             Some(std::env::current_dir()?.as_path())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scripts_filter_checks_for_clip_actions_and_sprite_code() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        swf::write::write_swf(
+            &Header {
+                compression: Compression::None,
+                version: 14,
+                stage_size: Rectangle::default(),
+                frame_rate: Fixed8::from_f32(24.),
+                num_frames: 1,
+            },
+            &[
+                Tag::Unknown {
+                    tag_code: 26,
+                    data: &[2, 1, 0, 1, 0],
+                },
+                Tag::Unknown {
+                    tag_code: 70,
+                    data: &[2, 0, 1, 0, 1, 0],
+                },
+                Tag::Unknown {
+                    tag_code: 94,
+                    data: &[2, 0, 1, 0, 1, 0],
+                },
+                Tag::Unknown {
+                    tag_code: 26,
+                    data: &[
+                        0x82, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 0,
+                        0,
+                    ],
+                },
+                Tag::DefineSprite(swf::Sprite {
+                    id: 1,
+                    num_frames: 1,
+                    tags: vec![Tag::ShowFrame],
+                }),
+                Tag::DefineSprite(swf::Sprite {
+                    id: 2,
+                    num_frames: 1,
+                    tags: vec![Tag::DoAction(&[7, 0]), Tag::ShowFrame],
+                }),
+                Tag::ShowFrame,
+            ],
+            &mut file,
+        )?;
+        let doc = Document::open(file.path().to_owned())?;
+        assert_eq!(Group::Code.filter(&doc.editor, ""), [3, 5]);
+        assert_eq!(Group::Code.filter(&doc.editor, "place"), [3]);
+        assert_eq!(View::for_tag(26, &[2, 1, 0, 1, 0]), View::Hex);
         Ok(())
     }
 
