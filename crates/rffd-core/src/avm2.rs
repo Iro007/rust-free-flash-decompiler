@@ -640,7 +640,7 @@ fn disassemble_avm2_code(code: &[u8], cpool: &ConstantPool) -> (Vec<Instruction>
             0x21 => Ok(("pushundefined", String::new())),
             0x23 => Ok(("nextvalue", String::new())),
             0x24 => Ok(("pushbyte", format!("{}", r.read_u8()? as i8))),
-            0x25 => Ok(("pushshort", format!("{}", r.read_u30()? as i32))),
+            0x25 => Ok(("pushshort", format!("{}", r.read_u30()? as i16))),
             0x26 => Ok(("pushtrue", String::new())),
             0x27 => Ok(("pushfalse", String::new())),
             0x28 => Ok(("pushnan", String::new())),
