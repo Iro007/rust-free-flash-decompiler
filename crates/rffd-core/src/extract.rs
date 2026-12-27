@@ -421,6 +421,15 @@ fn write_encoded_image(
 /// matching Flash Player's BitmapData pixel limit to prevent OOM on crafted SWFs.
 pub const MAX_LOSSLESS_PIXELS: usize = 16 * 1024 * 1024;
 
+/// Convert a premultiplied RGB channel from `DefineBitsLossless2` to straight alpha for PNG.
+fn unpremultiply_channel(channel: u8, alpha: u8) -> u8 {
+    if alpha == 0 || alpha == 255 {
+        return channel;
+    }
+    let straight = (u16::from(channel) * 255 + u16::from(alpha) / 2) / u16::from(alpha);
+    straight.min(255) as u8
+}
+
 /// Decode `DefineBitsLossless` / `DefineBitsLossless2` zlib pixel buffer into PNG bytes.
 fn lossless_to_png(bmp: &DefineBitsLossless<'_>) -> Result<Vec<u8>, RffdError> {
     let width = u32::from(bmp.width);
@@ -460,10 +469,18 @@ fn lossless_to_png(bmp: &DefineBitsLossless<'_>) -> Result<Vec<u8>, RffdError> {
                     let p_off = idx * entry_bytes;
                     let dst = (y * width as usize + x) * 4;
                     if let Some(p) = raw.get(p_off..p_off + entry_bytes) {
-                        rgba[dst] = p[0];
-                        rgba[dst + 1] = p[1];
-                        rgba[dst + 2] = p[2];
-                        rgba[dst + 3] = if has_alpha { p[3] } else { 255 };
+                        if has_alpha {
+                            let a = p[3];
+                            rgba[dst] = unpremultiply_channel(p[0], a);
+                            rgba[dst + 1] = unpremultiply_channel(p[1], a);
+                            rgba[dst + 2] = unpremultiply_channel(p[2], a);
+                            rgba[dst + 3] = a;
+                        } else {
+                            rgba[dst] = p[0];
+                            rgba[dst + 1] = p[1];
+                            rgba[dst + 2] = p[2];
+                            rgba[dst + 3] = 255;
+                        }
                     }
                 }
             }
@@ -495,12 +512,19 @@ fn lossless_to_png(bmp: &DefineBitsLossless<'_>) -> Result<Vec<u8>, RffdError> {
                     let src = (y * width as usize + x) * 4;
                     let dst = src;
                     if let Some(p) = raw.get(src..src + 4) {
-                        // SWF stores XRGB (v1) or ARGB (v2)
-                        let a = if has_alpha { p[0] } else { 255 };
-                        rgba[dst] = p[1];
-                        rgba[dst + 1] = p[2];
-                        rgba[dst + 2] = p[3];
-                        rgba[dst + 3] = a;
+                        // SWF stores XRGB (v1) or premultiplied ARGB (v2)
+                        if has_alpha {
+                            let a = p[0];
+                            rgba[dst] = unpremultiply_channel(p[1], a);
+                            rgba[dst + 1] = unpremultiply_channel(p[2], a);
+                            rgba[dst + 2] = unpremultiply_channel(p[3], a);
+                            rgba[dst + 3] = a;
+                        } else {
+                            rgba[dst] = p[1];
+                            rgba[dst + 1] = p[2];
+                            rgba[dst + 2] = p[3];
+                            rgba[dst + 3] = 255;
+                        }
                     }
                 }
             }
