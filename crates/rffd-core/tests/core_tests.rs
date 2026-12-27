@@ -31,9 +31,11 @@ fn build_test_swf(compression: SwfCompression) -> Vec<u8> {
         flags: ShapeFlag::empty(),
         styles: ShapeStyles {
             fill_styles: vec![FillStyle::Color(Color::from_rgb(0xFF0000, 255))],
-            line_styles: vec![LineStyle::new()
-                .with_width(Twips::from_pixels(1.0))
-                .with_color(Color::BLACK)],
+            line_styles: vec![
+                LineStyle::new()
+                    .with_width(Twips::from_pixels(1.0))
+                    .with_color(Color::BLACK),
+            ],
         },
         shape: vec![
             ShapeRecord::StyleChange(Box::new(StyleChangeData {
@@ -190,9 +192,9 @@ fn avm2_per_method_fault_isolation() {
     // 3 method bodies
     abc.push(3);
     let bodies: [&[u8]; 3] = [
-        &[0xD0, 0x30, 0x47],       // valid
-        &[0xD0, 0xFE, 0x47],       // invalid opcode 0xFE in middle
-        &[0x24, 0x07, 0x48],       // valid
+        &[0xD0, 0x30, 0x47], // valid
+        &[0xD0, 0xFE, 0x47], // invalid opcode 0xFE in middle
+        &[0x24, 0x07, 0x48], // valid
     ];
     for (idx, code) in bodies.iter().enumerate() {
         abc.push(idx as u8); // method_idx
@@ -255,4 +257,59 @@ fn fuzz_malformed_inputs_never_panic() {
         let _ = disassemble_abc(&buf, "prng_fuzz");
         let _ = disassemble_avm1(&buf, 9, "prng_fuzz");
     }
+}
+
+#[test]
+fn movie_prefix_respects_encoded_boundaries_and_size_budget() -> Result<(), rffd_core::RffdError> {
+    for kind in [
+        SwfCompression::None,
+        SwfCompression::Zlib,
+        SwfCompression::Lzma,
+    ] {
+        let movie = build_test_swf(kind);
+        let mut joined = movie.clone();
+        joined.extend_from_slice(&movie);
+        let (index, consumed) = SwfIndex::from_prefix(&joined, 1024 * 1024)?;
+        assert_eq!(consumed, movie.len());
+        assert_eq!(index.header().file_size, consumed as u64);
+        assert!(SwfIndex::from_prefix(&joined, 64).is_err());
+        assert!(SwfIndex::from_prefix(&movie[..movie.len() - 1], 1024 * 1024).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_sprites_are_bounded_before_decode() -> Result<(), rffd_core::RffdError> {
+    let mut record = vec![0, 0];
+    for _ in 0..128 {
+        let mut parent = ((39u16 << 6) | 63).to_le_bytes().to_vec();
+        parent.extend_from_slice(&(record.len() as u32 + 6).to_le_bytes());
+        parent.extend_from_slice(&[1, 0, 1, 0]);
+        parent.extend_from_slice(&record);
+        parent.extend_from_slice(&[0, 0]);
+        record = parent;
+    }
+    let mut bytes = b"FWS\x0a\x00\x00\x00\x00\x00\x00\x18\x01\x00".to_vec();
+    bytes.extend_from_slice(&record);
+    bytes.extend_from_slice(&[0, 3, 0, 0]); // empty DoAction, End
+    let size = bytes.len() as u32;
+    bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    let index = SwfIndex::from_bytes(&bytes)?;
+    assert!(index.decode_tag(0).is_err());
+    assert!(matches!(index.decode_tag(1), Ok(Tag::DoAction(_))));
+    Ok(())
+}
+
+#[test]
+fn long_function_names_do_not_multiply_into_child_labels() {
+    let mut header = vec![b'a'; 4096];
+    header.extend_from_slice(&[0, 0, 0, 1, 0]);
+    let mut bytes = vec![0x9b];
+    bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&[0, 0]);
+    let disasm = disassemble_avm1(&bytes, 8, "root");
+    assert_eq!(disasm.blocks.len(), 2);
+    assert!(disasm.blocks[1].name.len() <= 256);
+    assert!(disasm.blocks[0].instructions[0].operands.len() > 4096);
 }

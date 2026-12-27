@@ -7,6 +7,17 @@ use swf::avm1::types::{Action, CatchVar};
 /// Maximum nesting depth for recursive AVM1 blocks (`DefineFunction`, `With`, `Try`)
 /// to prevent stack or queue exhaustion on adversarial SWFs.
 pub const MAX_AVM1_NESTING_DEPTH: usize = 128;
+const MAX_BLOCKS: usize = 32_768;
+const MAX_INSTRUCTIONS: usize = 500_000;
+
+// The original name is retained in the defining instruction. Never copy
+// unbounded names into every descendant's display path.
+fn block_label(name: String) -> String {
+    if name.len() <= 256 {
+        return name;
+    }
+    format!("…{}", &name[name.ceil_char_boundary(name.len() - 253)..])
+}
 
 /// Disassembled AVM1 (ActionScript 1/2) block with fault isolation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,7 +55,9 @@ pub fn disassemble_avm1(bytes: &[u8], swf_version: u8, label: &str) -> Avm1Disas
     let mut blocks = Vec::new();
     let mut next_id = 0usize;
     let mut queue: VecDeque<(String, &[u8], usize)> = VecDeque::new();
-    queue.push_back((label.to_string(), bytes, 0));
+    queue.push_back((block_label(label.to_string()), bytes, 0));
+    let mut remaining = MAX_INSTRUCTIONS;
+    let mut text_budget = 32usize * 1024 * 1024;
 
     while let Some((name, slice, depth)) = queue.pop_front() {
         let block_id = next_id;
@@ -70,6 +83,11 @@ pub fn disassemble_avm1(bytes: &[u8], swf_version: u8, label: &str) -> Avm1Disas
 
         let total_len = slice.len();
         while !reader.get_ref().is_empty() {
+            if remaining == 0 || text_budget == 0 || next_id + queue.len() > MAX_BLOCKS - 3 {
+                error = Some("AVM1 disassembly resource limit exceeded".into());
+                break;
+            }
+            remaining -= 1;
             let offset = total_len.saturating_sub(reader.get_ref().len());
             let opcode = reader.get_ref().first().copied().unwrap_or(0);
 
@@ -92,7 +110,7 @@ pub fn disassemble_avm1(bytes: &[u8], swf_version: u8, label: &str) -> Avm1Disas
                             } else {
                                 format!("{name}::{fn_name}")
                             };
-                            queue.push_back((display, func.actions, depth + 1));
+                            queue.push_back((block_label(display), func.actions, depth + 1));
                         }
                         Action::DefineFunction2(func) => {
                             let fn_name = func.name.to_str_lossy(swf::UTF_8).into_owned();
@@ -101,32 +119,32 @@ pub fn disassemble_avm1(bytes: &[u8], swf_version: u8, label: &str) -> Avm1Disas
                             } else {
                                 format!("{name}::{fn_name}")
                             };
-                            queue.push_back((display, func.actions, depth + 1));
+                            queue.push_back((block_label(display), func.actions, depth + 1));
                         }
                         Action::With(w) => {
                             queue.push_back((
-                                format!("{name}::with_{offset:04x}"),
+                                block_label(format!("{name}::with_{offset:04x}")),
                                 w.actions,
                                 depth + 1,
                             ));
                         }
                         Action::Try(t) => {
                             queue.push_back((
-                                format!("{name}::try_{offset:04x}"),
+                                block_label(format!("{name}::try_{offset:04x}")),
                                 t.try_body,
                                 depth + 1,
                             ));
                             if let Some((catch_var, catch_bytes)) = &t.catch_body {
                                 let target = format_catch_var(catch_var);
                                 queue.push_back((
-                                    format!("{name}::catch_{offset:04x}({target})"),
+                                    block_label(format!("{name}::catch_{offset:04x}({target})")),
                                     catch_bytes,
                                     depth + 1,
                                 ));
                             }
                             if let Some(finally_bytes) = t.finally_body {
                                 queue.push_back((
-                                    format!("{name}::finally_{offset:04x}"),
+                                    block_label(format!("{name}::finally_{offset:04x}")),
                                     finally_bytes,
                                     depth + 1,
                                 ));
@@ -136,6 +154,7 @@ pub fn disassemble_avm1(bytes: &[u8], swf_version: u8, label: &str) -> Avm1Disas
                     }
 
                     let (mnemonic, operands) = format_avm1_action(&action);
+                    text_budget = text_budget.saturating_sub(mnemonic.len() + operands.len());
                     instructions.push(Instruction {
                         offset,
                         opcode,
@@ -200,7 +219,10 @@ fn format_avm1_action(action: &Action<'_>) -> (String, String) {
                 .iter()
                 .map(|s| format!("{:?}", s.to_str_lossy(swf::UTF_8)))
                 .collect();
-            ("ConstantPool".to_string(), format!("[{}]", items.join(", ")))
+            (
+                "ConstantPool".to_string(),
+                format!("[{}]", items.join(", ")),
+            )
         }
         Action::DefineFunction(f) => {
             let fname = f.name.to_str_lossy(swf::UTF_8);
@@ -211,11 +233,7 @@ fn format_avm1_action(action: &Action<'_>) -> (String, String) {
                 .collect();
             (
                 "DefineFunction".to_string(),
-                format!(
-                    "{fname}({}) [{} bytes]",
-                    params.join(", "),
-                    f.actions.len()
-                ),
+                format!("{fname}({}) [{} bytes]", params.join(", "), f.actions.len()),
             )
         }
         Action::DefineFunction2(f) => {
@@ -227,11 +245,7 @@ fn format_avm1_action(action: &Action<'_>) -> (String, String) {
                 .collect();
             (
                 "DefineFunction2".to_string(),
-                format!(
-                    "{fname}({}) [{} bytes]",
-                    params.join(", "),
-                    f.actions.len()
-                ),
+                format!("{fname}({}) [{} bytes]", params.join(", "), f.actions.len()),
             )
         }
         Action::With(w) => ("With".to_string(), format!("[{} bytes]", w.actions.len())),

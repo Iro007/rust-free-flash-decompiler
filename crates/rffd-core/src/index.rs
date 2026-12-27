@@ -1,14 +1,15 @@
 use crate::error::RffdError;
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Cursor, Read};
 use std::path::Path;
 
 /// Maximum decompressed SWF body size (512 MiB) to defend against zip bombs.
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+const MAX_TAGS: usize = 1_000_000;
+const MAX_SPRITE_DEPTH: usize = 16;
 
 /// Backing storage for an indexed SWF.
 ///
@@ -138,17 +139,29 @@ impl SwfIndex {
                     mmap,
                     body_offset: 8,
                 };
-                Self::build_from_backing(backing, compression, version, file_size, uncompressed_length)
+                Self::build_from_backing(
+                    backing,
+                    compression,
+                    version,
+                    file_size,
+                    uncompressed_length,
+                )
             }
             CompressionKind::Zlib | CompressionKind::Lzma => {
-                let body = decompress_body(
+                let (body, _) = decompress_body(
                     compression,
                     mmap.get(8..).unwrap_or(&[]),
                     uncompressed_length,
                     DEFAULT_MAX_DECOMPRESSED_BYTES,
                 )?;
                 let backing = SwfBacking::Owned(body);
-                Self::build_from_backing(backing, compression, version, file_size, uncompressed_length)
+                Self::build_from_backing(
+                    backing,
+                    compression,
+                    version,
+                    file_size,
+                    uncompressed_length,
+                )
             }
         }
     }
@@ -159,13 +172,21 @@ impl SwfIndex {
         let (compression, version, uncompressed_length) = parse_outer_header(bytes)?;
         let rest = bytes.get(8..).unwrap_or(&[]);
         let body = match compression {
+            CompressionKind::None if rest.len() > DEFAULT_MAX_DECOMPRESSED_BYTES => {
+                return Err(RffdError::DecompressionLimitExceeded {
+                    limit: DEFAULT_MAX_DECOMPRESSED_BYTES,
+                });
+            }
             CompressionKind::None => rest.to_vec(),
-            CompressionKind::Zlib | CompressionKind::Lzma => decompress_body(
-                compression,
-                rest,
-                uncompressed_length,
-                DEFAULT_MAX_DECOMPRESSED_BYTES,
-            )?,
+            CompressionKind::Zlib | CompressionKind::Lzma => {
+                decompress_body(
+                    compression,
+                    rest,
+                    uncompressed_length,
+                    DEFAULT_MAX_DECOMPRESSED_BYTES,
+                )?
+                .0
+            }
         };
         Self::build_from_backing(
             SwfBacking::Owned(body),
@@ -174,6 +195,34 @@ impl SwfIndex {
             file_size,
             uncompressed_length,
         )
+    }
+
+    /// Read exactly one complete movie from the start of a larger buffer.
+    /// The returned length is the *encoded* length, not the FileLength field.
+    pub fn from_prefix(bytes: &[u8], max_bytes: usize) -> Result<(Self, usize), RffdError> {
+        let (kind, version, length) = parse_outer_header(bytes)?;
+        let limit = max_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES);
+        if length as usize > limit {
+            return Err(RffdError::DecompressionLimitExceeded { limit });
+        }
+        let (index, consumed) = if kind == CompressionKind::None {
+            let movie = bytes.get(..length as usize).ok_or(RffdError::Truncated {
+                offset: bytes.len(),
+            })?;
+            (Self::from_bytes(movie)?, movie.len())
+        } else {
+            let (body, used) = decompress_body(kind, &bytes[8..], length, limit)?;
+            let index = Self::build_from_backing(
+                SwfBacking::Owned(body),
+                kind,
+                version,
+                (used + 8) as u64,
+                length,
+            )?;
+            (index, used + 8)
+        };
+        index.validate_complete()?;
+        Ok((index, consumed))
     }
 
     fn build_from_backing(
@@ -186,7 +235,7 @@ impl SwfIndex {
         let body = backing.body();
         let (stage_w, stage_h, frame_rate, num_frames, tags_start_offset) =
             parse_inner_header(body)?;
-        let tags = scan_tag_table(body, tags_start_offset);
+        let tags = scan_tag_table(body, tags_start_offset)?;
 
         let avm_kind = detect_avm_kind(body, &tags);
 
@@ -227,6 +276,31 @@ impl SwfIndex {
         self.tags_start_offset
     }
 
+    /// RECT, frame rate/count, and the original uncompressed tag stream.
+    pub fn body(&self) -> &[u8] {
+        self.backing.body()
+    }
+
+    /// Inspection can still operate without a final End tag. Editing and nested
+    /// extraction require an unambiguous, complete movie instead.
+    pub fn validate_complete(&self) -> Result<(), RffdError> {
+        if self.body().len() + 8 != self.header.uncompressed_length as usize {
+            return Err(RffdError::InvalidMovie(
+                "FileLength does not match body".into(),
+            ));
+        }
+        if !self
+            .tags
+            .last()
+            .is_some_and(|tag| tag.code == 0 && tag.data_len == 0)
+        {
+            return Err(RffdError::InvalidMovie(
+                "missing or malformed End tag".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Zero-copy slice of a tag's raw payload bytes.
     pub fn raw_tag_payload(&self, index: usize) -> Option<&[u8]> {
         let entry = self.tags.get(index)?;
@@ -253,12 +327,18 @@ impl SwfIndex {
             offset: entry.header_offset,
         })?;
 
-        let mut reader = swf::read::Reader::new(record, self.header.version);
-        reader.read_tag().map_err(|err| RffdError::TagDecode {
+        let failure = |message| RffdError::TagDecode {
             index,
             code: entry.code,
-            message: err.to_string(),
-        })
+            message,
+        };
+        if entry.code == 39 {
+            check_sprite(&record[entry.data_offset - entry.header_offset..])
+                .map_err(|e| failure(e.to_string()))?;
+        }
+        std::panic::catch_unwind(|| swf::read::Reader::new(record, self.header.version).read_tag())
+            .map_err(|_| failure("tag parser rejected malformed data".into()))?
+            .map_err(|err| failure(err.to_string()))
     }
 
     /// Return a tag histogram mapping `tag_name -> count`.
@@ -273,7 +353,9 @@ impl SwfIndex {
 
 fn parse_outer_header(bytes: &[u8]) -> Result<(CompressionKind, u8, u32), RffdError> {
     if bytes.len() < 8 {
-        return Err(RffdError::Truncated { offset: bytes.len() });
+        return Err(RffdError::Truncated {
+            offset: bytes.len(),
+        });
     }
     let compression = match &bytes[0..3] {
         b"FWS" => CompressionKind::None,
@@ -283,6 +365,11 @@ fn parse_outer_header(bytes: &[u8]) -> Result<(CompressionKind, u8, u32), RffdEr
     };
     let version = bytes[3];
     let uncompressed_length = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version == 0 || uncompressed_length < 13 {
+        return Err(RffdError::InvalidMovie(
+            "invalid version or FileLength".into(),
+        ));
+    }
     Ok((compression, version, uncompressed_length))
 }
 
@@ -291,62 +378,84 @@ fn decompress_body(
     compressed: &[u8],
     declared_uncompressed_len: u32,
     max_bytes: usize,
-) -> Result<Vec<u8>, RffdError> {
+) -> Result<(Vec<u8>, usize), RffdError> {
     let expected_body_len = (declared_uncompressed_len as usize).saturating_sub(8);
     if expected_body_len > max_bytes {
         return Err(RffdError::DecompressionLimitExceeded { limit: max_bytes });
     }
 
-    let mut out = Vec::with_capacity(expected_body_len.min(4 * 1024 * 1024));
     match compression {
-        CompressionKind::None => {
-            if compressed.len() > max_bytes {
-                return Err(RffdError::DecompressionLimitExceeded { limit: max_bytes });
-            }
-            out.extend_from_slice(compressed);
-        }
-        CompressionKind::Zlib => {
-            let decoder = ZlibDecoder::new(compressed);
-            let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
-            limited.read_to_end(&mut out).map_err(|e| RffdError::Decompression {
-                codec: "zlib",
-                message: e.to_string(),
-            })?;
-            if out.len() > max_bytes {
-                return Err(RffdError::DecompressionLimitExceeded { limit: max_bytes });
-            }
-        }
+        CompressionKind::None => Err(RffdError::InvalidMovie("expected compressed SWF".into())),
+        CompressionKind::Zlib => inflate_exact(compressed, expected_body_len),
         CompressionKind::Lzma => {
-            // SWF ZWS layout after the 8-byte header:
-            //   4 bytes: compressed length (u32 LE)
-            //   5 bytes: LZMA properties (lc/lp/pb + dict size)
-            //   N bytes: raw LZMA stream
-            // Standard LZMA header expects 5-byte props + 8-byte uncompressed size (LE).
-            if compressed.len() < 9 {
-                return Err(RffdError::Truncated {
-                    offset: 8 + compressed.len(),
-                });
-            }
-            let props = &compressed[4..9];
-            let lzma_payload = &compressed[9..];
-            let mut synth = Vec::with_capacity(13 + lzma_payload.len());
-            synth.extend_from_slice(props);
-            synth.extend_from_slice(&(expected_body_len as u64).to_le_bytes());
-            synth.extend_from_slice(lzma_payload);
-
-            let mut cursor = Cursor::new(synth);
-            lzma_rs::lzma_decompress(&mut cursor, &mut out).map_err(|e| {
+            // ZWS omits the standard LZMA size field; CompressedLength excludes
+            // both its own four bytes and the five properties bytes.
+            let raw_len = compressed
+                .first_chunk::<4>()
+                .ok_or(RffdError::Truncated { offset: 8 })?;
+            let used = (u32::from_le_bytes(*raw_len) as usize).saturating_add(9);
+            let mut input = compressed.get(4..used).ok_or(RffdError::Truncated {
+                offset: 8 + compressed.len(),
+            })?;
+            let mut out = Vec::with_capacity(expected_body_len.min(64 * 1024));
+            let options = lzma_rs::decompress::Options {
+                unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(
+                    expected_body_len as u64,
+                )),
+                memlimit: Some(expected_body_len.min(64 * 1024 * 1024)),
+                ..Default::default()
+            };
+            lzma_rs::lzma_decompress_with_options(&mut input, &mut out, &options).map_err(|e| {
                 RffdError::Decompression {
                     codec: "lzma",
                     message: e.to_string(),
                 }
             })?;
-            if out.len() > max_bytes {
-                return Err(RffdError::DecompressionLimitExceeded { limit: max_bytes });
+            if out.len() != expected_body_len {
+                return Err(RffdError::InvalidMovie("LZMA size mismatch".into()));
             }
+            Ok((out, used))
         }
     }
-    Ok(out)
+}
+
+/// Unlike `Read::read_to_end`, require the zlib trailer and stop at the
+/// stream boundary even when several compressed movies share one blob.
+pub(crate) fn inflate_exact(input: &[u8], expected: usize) -> Result<(Vec<u8>, usize), RffdError> {
+    let mut decoder = Decompress::new(true);
+    let mut out = Vec::with_capacity(expected.min(64 * 1024));
+    let mut scratch = [0; 16384];
+    let fail = |message| RffdError::Decompression {
+        codec: "zlib",
+        message,
+    };
+    loop {
+        let before = decoder.total_in() as usize;
+        let available = (expected - out.len() + 1).min(scratch.len());
+        let status = decoder
+            .decompress(
+                &input[before..],
+                &mut scratch[..available],
+                FlushDecompress::None,
+            )
+            .map_err(|e| fail(e.to_string()))?;
+        let used = decoder.total_in() as usize;
+        let size = decoder.total_out() as usize;
+        if size > expected {
+            return Err(fail("output exceeds declared size".into()));
+        }
+        if size == out.len() && used == before && status != Status::StreamEnd {
+            return Err(fail("truncated stream".into()));
+        }
+        out.extend_from_slice(&scratch[..size - out.len()]);
+        if status == Status::StreamEnd {
+            return if size == expected {
+                Ok((out, used))
+            } else {
+                Err(fail(format!("expected {expected} bytes, got {size}")))
+            };
+        }
+    }
 }
 
 /// Parse the SWF RECT, frame rate (8.8 fixed), and frame count from the uncompressed body.
@@ -357,9 +466,9 @@ fn parse_inner_header(body: &[u8]) -> Result<(i32, i32, f64, u16, usize), RffdEr
     let nbits = usize::from(body[0] >> 3);
     let total_bits = 5usize.saturating_add(nbits.saturating_mul(4));
     let rect_bytes = total_bits.div_ceil(8);
-    let header_end = rect_bytes.checked_add(4).ok_or(RffdError::Truncated {
-        offset: body.len(),
-    })?;
+    let header_end = rect_bytes
+        .checked_add(4)
+        .ok_or(RffdError::Truncated { offset: body.len() })?;
     if body.len() < header_end {
         return Err(RffdError::Truncated { offset: body.len() });
     }
@@ -397,52 +506,92 @@ fn read_sb(data: &[u8], bit_pos: &mut usize, nbits: usize) -> i32 {
     ((val << shift) as i32) >> shift
 }
 
-/// Scan the tag record stream without decoding any tag payloads.
-///
-/// Stops gracefully on `End` (code 0) or if a malformed tag runs past EOF.
-fn scan_tag_table(body: &[u8], start_offset: usize) -> Vec<TagEntry> {
+fn next_tag(body: &[u8], pos: &mut usize, index: usize) -> Result<TagEntry, RffdError> {
+    let header_offset = *pos;
+    let truncated = || RffdError::Truncated {
+        offset: header_offset + 8,
+    };
+    let header = body
+        .get(*pos..)
+        .and_then(<[u8]>::first_chunk::<2>)
+        .ok_or_else(truncated)?;
+    let packed = u16::from_le_bytes(*header);
+    *pos += 2;
+    let mut data_len = usize::from(packed & 63);
+    if data_len == 63 {
+        let length = body[*pos..].first_chunk::<4>().ok_or_else(truncated)?;
+        data_len = u32::from_le_bytes(*length) as usize;
+        *pos += 4;
+    }
+    let data_offset = *pos;
+    if data_len > body.len() - data_offset {
+        return Err(truncated());
+    }
+    *pos += data_len;
+    Ok(TagEntry {
+        index,
+        code: packed >> 6,
+        header_offset,
+        data_offset,
+        data_len,
+    })
+}
+
+fn scan_tag_table(body: &[u8], start_offset: usize) -> Result<Vec<TagEntry>, RffdError> {
     let mut tags = Vec::new();
     let mut pos = start_offset;
-    let mut index = 0usize;
-
-    while pos.saturating_add(2) <= body.len() {
-        let header_offset = pos;
-        let tag_code_and_len = u16::from_le_bytes([body[pos], body[pos + 1]]);
-        let code = tag_code_and_len >> 6;
-        let short_len = usize::from(tag_code_and_len & 0x3f);
-        pos += 2;
-
-        let data_len = if short_len == 0x3f {
-            if pos.saturating_add(4) > body.len() {
-                break;
-            }
-            let len = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]])
-                as usize;
-            pos += 4;
-            len
-        } else {
-            short_len
-        };
-
-        let data_offset = pos;
-        let clamped_len = data_len.min(body.len().saturating_sub(data_offset));
-
-        tags.push(TagEntry {
-            index,
-            code,
-            header_offset,
-            data_offset,
-            data_len: clamped_len,
-        });
-        index += 1;
-
-        pos = data_offset.saturating_add(clamped_len);
-        if code == 0 {
+    while pos < body.len() {
+        if tags.len() >= MAX_TAGS {
+            return Err(RffdError::Limit("too many SWF tags"));
+        }
+        let entry = next_tag(body, &mut pos, tags.len())?;
+        tags.push(entry);
+        if entry.code == 0 {
             break;
         }
     }
+    Ok(tags)
+}
 
-    tags
+/// The upstream decoder recursively expands a sprite. Walk only the record
+/// boundaries first so recursion and allocations are bounded before it runs.
+fn check_sprite(bytes: &[u8]) -> Result<(), RffdError> {
+    let mut stack = vec![(bytes, 4usize)];
+    let mut count = 0usize;
+    while let Some((data, pos)) = stack.last_mut() {
+        count += 1;
+        if count > 131_072 {
+            return Err(RffdError::Limit("too many tags in sprite"));
+        }
+        let tag = next_tag(data, pos, count)?;
+        match tag.code {
+            0 => {
+                stack.pop();
+            }
+            39 => {
+                let child = &data[tag.data_offset..*pos];
+                if stack.len() >= MAX_SPRITE_DEPTH {
+                    return Err(RffdError::Limit("sprite nesting too deep"));
+                }
+                stack.push((child, 4));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn sprite_has_actions(data: &[u8]) -> bool {
+    let mut pos = 4;
+    while let Ok(tag) = next_tag(data, &mut pos, 0) {
+        match tag.code {
+            0 => break,
+            7 | 12 | 34 | 59 => return true,
+            26 | 70 | 94 if tag.data_len > 0 && data[tag.data_offset] & 0x80 != 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn detect_avm_kind(body: &[u8], tags: &[TagEntry]) -> AvmKind {
@@ -453,14 +602,22 @@ fn detect_avm_kind(body: &[u8], tags: &[TagEntry]) -> AvmKind {
         match tag.code {
             // FileAttributes: bit 3 (0x08) = ActionScript3
             69 => {
-                if let Some(first) = body.get(tag.data_offset)
+                if tag.data_len > 0
+                    && let Some(first) = body.get(tag.data_offset)
                     && (first & 0x08) != 0
                 {
                     has_avm2 = true;
                 }
             }
-            // DoAction (12), DoInitAction (59)
             12 | 59 => has_avm1 = true,
+            7 | 34 if !has_avm2 => has_avm1 = true,
+            26 | 70 | 94 if tag.data_len > 0 && body[tag.data_offset] & 0x80 != 0 => {
+                has_avm1 = true
+            }
+            39 if !has_avm1 && !has_avm2 => {
+                has_avm1 =
+                    sprite_has_actions(&body[tag.data_offset..tag.data_offset + tag.data_len]);
+            }
             // DoAbc (72), DoAbc2 (82)
             72 | 82 => has_avm2 = true,
             _ => {}
@@ -562,6 +719,7 @@ pub fn tag_code_name(code: u16) -> &'static str {
         90 => "DefineBitsJpeg4",
         91 => "DefineFont4",
         93 => "EnableTelemetry",
+        94 => "PlaceObject4",
         _ => "UnknownTag",
     }
 }

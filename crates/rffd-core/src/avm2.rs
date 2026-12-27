@@ -517,6 +517,9 @@ fn parse_constant_pool(r: &mut AbcReader<'_>) -> Result<ConstantPool, String> {
             0x1D => {
                 let base = r.read_u30()?;
                 let count = r.read_u30()? as usize;
+                if count > 256 || count > r.remaining() {
+                    return Err("invalid TypeName parameter count".into());
+                }
                 let mut params = Vec::with_capacity(count);
                 for _ in 0..count {
                     params.push(r.read_u30()?);
@@ -619,6 +622,9 @@ fn disassemble_avm2_code(code: &[u8], cpool: &ConstantPool) -> (Vec<Instruction>
             0x1B => {
                 let default_off = r.read_s24()?;
                 let case_count = r.read_u30()? as usize;
+                if case_count >= 65_536 || case_count >= r.remaining() / 3 {
+                    return Err("invalid lookupswitch case count".into());
+                }
                 let mut targets = Vec::with_capacity(case_count.saturating_add(1).min(256));
                 for _ in 0..=case_count {
                     targets.push(format_branch(offset, r.read_s24()?));

@@ -12,6 +12,12 @@ pub enum RffdError {
     #[error("truncated SWF header or stream at offset {offset}")]
     Truncated { offset: usize },
 
+    #[error("invalid SWF: {0}")]
+    InvalidMovie(String),
+
+    #[error("resource limit exceeded: {0}")]
+    Limit(&'static str),
+
     #[error("decompression error ({codec}): {message}")]
     Decompression {
         codec: &'static str,
