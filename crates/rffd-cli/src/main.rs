@@ -1,7 +1,5 @@
 use clap::{Parser, Subcommand};
-use rffd_core::{
-    AssetFilter, SwfIndex, disassemble_abc, disassemble_avm1, extract_assets, peak_rss_kb,
-};
+use rffd_core::{AssetFilter, SwfIndex, Vm, extract_assets, peak_rss_kb};
 use rffd_unpack::scan_nested_swfs;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -9,7 +7,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use swf::Tag;
 
 #[derive(Parser)]
 #[command(
@@ -247,7 +244,6 @@ fn cmd_disasm(
     let include_avm2 = only_avm2 || !only_avm1;
 
     let index = SwfIndex::open(file)?;
-    let swf_version = index.header().version;
 
     if let Some(dir) = output {
         fs::create_dir_all(dir)?;
@@ -256,156 +252,27 @@ fn cmd_disasm(
     let mut script_count = 0usize;
     let mut isolated_errors = 0usize;
 
-    for entry in index.tags() {
-        let is_avm1 = matches!(entry.code, 12 | 26 | 34 | 39 | 59 | 70);
-        let is_avm2 = matches!(entry.code, 72 | 82);
-        if !((include_avm1 && is_avm1) || (include_avm2 && is_avm2)) {
-            continue;
-        }
-
-        let tag = match index.decode_tag(entry.index) {
-            Ok(t) => t,
+    for result in index.scripts() {
+        let script = match result {
+            Ok(script) => script,
             Err(err) => {
                 isolated_errors += 1;
-                eprintln!(
-                    "; [rffd-error] failed to decode tag #{} (code {}): {err}",
-                    entry.index, entry.code
-                );
+                eprintln!("; [rffd-error] {err}");
                 continue;
             }
         };
-
-        let mut outputs: Vec<(String, String, usize)> = Vec::new();
-        match tag {
-            Tag::DoAbc(bytes) if include_avm2 => {
-                let label = format!("avm2_doabc_tag{}", entry.index);
-                let d = disassemble_abc(bytes, &label);
-                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
-            }
-            Tag::DoAbc2(abc) if include_avm2 => {
-                let raw = abc.name.to_str_lossy(swf::UTF_8);
-                let clean: String = raw
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .take(48)
-                    .collect();
-                let label = if clean.is_empty() {
-                    format!("avm2_doabc2_tag{}", entry.index)
-                } else {
-                    format!("avm2_doabc2_tag{}_{clean}", entry.index)
-                };
-                let d = disassemble_abc(abc.data, &label);
-                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
-            }
-            Tag::DoAction(actions) if include_avm1 => {
-                let label = format!("avm1_doaction_tag{}", entry.index);
-                let d = disassemble_avm1(actions, swf_version, &label);
-                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
-            }
-            Tag::DoInitAction { id, action_data } if include_avm1 => {
-                let label = format!("avm1_doinit_{id}_tag{}", entry.index);
-                let d = disassemble_avm1(action_data, swf_version, &label);
-                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
-            }
-            Tag::DefineButton2(btn) if include_avm1 => {
-                for (act_idx, act) in btn.actions.iter().enumerate() {
-                    if act.action_data.is_empty() {
-                        continue;
-                    }
-                    let stem = format!("avm1_button_{}_tag{}_action{act_idx}", btn.id, entry.index);
-                    let trigger = rffd_core::avm1::format_button_action_trigger(act);
-                    let label = format!("{stem} [on {trigger}]");
-                    let d = disassemble_avm1(act.action_data, swf_version, &label);
-                    outputs.push((format!("{stem}.pcode"), d.to_pcode_text(), d.error_count()));
-                }
-            }
-            Tag::PlaceObject(po) if include_avm1 => {
-                for (act_idx, act) in po
-                    .clip_actions
-                    .iter()
-                    .flat_map(|ca| ca.records.iter())
-                    .enumerate()
-                {
-                    if act.action_data.is_empty() {
-                        continue;
-                    }
-                    let stem =
-                        format!("avm1_clip_tag{}_depth{}_{act_idx}", entry.index, po.depth);
-                    let trigger = rffd_core::avm1::format_clip_action_trigger(act);
-                    let label = format!("{stem} [on {trigger}]");
-                    let d = disassemble_avm1(act.action_data, swf_version, &label);
-                    outputs.push((format!("{stem}.pcode"), d.to_pcode_text(), d.error_count()));
-                }
-            }
-            Tag::DefineSprite(sprite) if include_avm1 => {
-                let mut frame = 1usize;
-                for (sub_idx, sub_tag) in sprite.tags.iter().enumerate() {
-                    match sub_tag {
-                        Tag::ShowFrame => frame += 1,
-                        Tag::DoAction(actions) => {
-                            let label = format!(
-                                "avm1_sprite_{}_frame{frame}_tag{}_sub{sub_idx}",
-                                sprite.id, entry.index
-                            );
-                            let d = disassemble_avm1(actions, swf_version, &label);
-                            outputs.push((
-                                format!("{label}.pcode"),
-                                d.to_pcode_text(),
-                                d.error_count(),
-                            ));
-                        }
-                        Tag::DoInitAction { id, action_data } => {
-                            let label = format!(
-                                "avm1_sprite_{}_init{id}_tag{}_sub{sub_idx}",
-                                sprite.id, entry.index
-                            );
-                            let d = disassemble_avm1(action_data, swf_version, &label);
-                            outputs.push((
-                                format!("{label}.pcode"),
-                                d.to_pcode_text(),
-                                d.error_count(),
-                            ));
-                        }
-                        Tag::PlaceObject(po) => {
-                            for (act_idx, act) in po
-                                .clip_actions
-                                .iter()
-                                .flat_map(|ca| ca.records.iter())
-                                .enumerate()
-                            {
-                                if act.action_data.is_empty() {
-                                    continue;
-                                }
-                                let stem = format!(
-                                    "avm1_sprite_{}_clip_tag{}_sub{sub_idx}_{act_idx}",
-                                    sprite.id, entry.index
-                                );
-                                let trigger = rffd_core::avm1::format_clip_action_trigger(act);
-                                let label = format!("{stem} [on {trigger}]");
-                                let d = disassemble_avm1(act.action_data, swf_version, &label);
-                                outputs.push((
-                                    format!("{stem}.pcode"),
-                                    d.to_pcode_text(),
-                                    d.error_count(),
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        let prefix = match script.vm {
+            Vm::Avm1 if include_avm1 => "avm1",
+            Vm::Avm2 if include_avm2 => "avm2",
             _ => continue,
-        }
-
-        for (filename, text, errs) in outputs {
-            script_count += 1;
-            isolated_errors += errs;
-
-            if let Some(dir) = output {
-                fs::write(dir.join(&filename), text)?;
-            } else {
-                print!("{text}");
-            }
+        };
+        let (text, errors) = script.pcode();
+        script_count += 1;
+        isolated_errors += errors;
+        if let Some(dir) = output {
+            fs::write(dir.join(format!("{prefix}_{}.pcode", script.stem)), text)?;
+        } else {
+            print!("{text}");
         }
     }
 

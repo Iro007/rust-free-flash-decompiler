@@ -1,9 +1,11 @@
+pub mod abc;
 pub mod avm1;
 pub mod avm2;
 pub mod bitmap;
 pub mod error;
 pub mod extract;
 pub mod index;
+pub mod opcode;
 pub mod scripts;
 pub mod svg;
 
