@@ -179,7 +179,7 @@ fn method_signature_catch_and_limits_are_local() {
         text.contains("function method_0(n:int):int") && text.contains("catch (failure:Error)"),
         "{text}"
     );
-    assert!(text.contains("Unreachable try exit"), "{text}");
+    assert!(text.contains("throw \"Unreachable try exit\";"), "{text}");
     let report = SourceOptions {
         limits: Limits {
             timeout: Duration::ZERO,

@@ -611,7 +611,7 @@ impl Writer<'_> {
         self.line(depth, "}")?;
         if join.is_none() && self.plan.vm == Vm::Avm2 {
             // Strict ASC still expects a terminal after all-returning handlers.
-            self.line(depth, "throw new Error(\"Unreachable try exit\");")?;
+            self.line(depth, "throw \"Unreachable try exit\";")?;
         }
         Ok(join)
     }
@@ -625,7 +625,7 @@ impl Writer<'_> {
     // Strict AS3 compilers require a terminal even after an infinite loop.
     fn unreachable_tail(&mut self, depth: usize) -> Result<()> {
         if self.plan.vm == Vm::Avm2 {
-            self.line(depth, "throw new Error(\"Unreachable loop exit\");")?;
+            self.line(depth, "throw \"Unreachable loop exit\";")?;
         }
         Ok(())
     }

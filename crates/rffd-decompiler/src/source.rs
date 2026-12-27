@@ -49,7 +49,7 @@ impl SourceReport {
         let message = clean(&error.to_string());
         self.note(method, true, &message);
         let label = method.map_or_else(|| "script".into(), |i| format!("method #{i}"));
-        format!("// [rffd-error] {label}: {message}\nthrow new Error(\"Unrecovered {label}\");\n")
+        format!("// [rffd-error] {label}: {message}\nthrow \"Unrecovered {label}\";\n")
     }
 }
 
