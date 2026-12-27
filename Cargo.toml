@@ -6,7 +6,9 @@ members = [
     "crates/rffd-deobf",
     "crates/rffd-unpack",
     "crates/rffd-cli",
+    "crates/rffd-ui",
 ]
+default-members = ["crates/rffd-cli", "crates/rffd-core", "crates/rffd-decompiler", "crates/rffd-deobf", "crates/rffd-unpack"]
 
 [workspace.package]
 version = "0.1.0"
