@@ -307,6 +307,8 @@ fn editing_abc_retains_names_and_other_bodies_across_u30_growth()
         &[0x26, 0x30, 0x26, 0x30, 0x47],
         &[0x1d, 0x47],
         &[0x2c, 1, 0x48],
+        &[0x60, 0, 0x48],
+        &[0xd0, 0x6c, 0, 0x48],
         &[0xd1, 0x48],
         &[0x10, 0, 0, 0],
         &[0x02],
@@ -318,6 +320,17 @@ fn editing_abc_retains_names_and_other_bodies_across_u30_growth()
         );
     }
     assert_eq!(editor.changes().len(), 0);
+    editor.replace(0, &abc)?;
+    let mut dynamic = abc.clone();
+    dynamic.splice(10..11, [2, 0x11]); // RTQNameL #1
+    editor.replace(0, &dynamic)?;
+    for op in [0x60, 0x5f] {
+        assert!(editor.replace_method(0, 0, &[op, 1, 0x48]).is_err());
+    }
+    for op in [0x80, 0x86, 0xb2] {
+        assert!(editor.replace_method(0, 0, &[0x26, op, 1, 0x48]).is_err());
+    }
+    editor.replace_method(0, 0, &[0x26, 0x26, 0x5e, 1, 0x48])?;
     editor.replace(0, &abc)?;
     editor.replace_method(0, 0, &[0x47, 0x10, 0, 0, 0])?;
     editor.replace_method(0, 0, &code)?;

@@ -101,7 +101,17 @@ fn valid_operands(abc: &Abc<'_>, body: &Body<'_>, op: &Op) -> bool {
         Form::Uint => i < p.uints.len(),
         Form::Double => i < p.doubles.len(),
         Form::Namespace => i < p.namespaces.len(),
-        Form::Name | Form::NameArgs => i < p.names.len(),
+        Form::Name | Form::NameArgs => {
+            i != 0
+                && p.names.get(i).is_some_and(|name| match op.code {
+                    Code::GetLex | Code::FindDef => name.runtime_parts() == 0,
+                    Code::Coerce | Code::AsType | Code::IsType => {
+                        name.runtime_parts() == 0 && !name.is_attribute()
+                    }
+                    _ => true,
+                })
+        }
+        Form::Slot => i != 0,
         Form::Method | Form::MethodArgs => i < abc.signatures.len(),
         Form::Class => i < abc.classes.len(),
         Form::Catch => i < body.exceptions.len(),
