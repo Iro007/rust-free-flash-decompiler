@@ -26,6 +26,7 @@ pub struct Document {
 
 impl Document {
     pub fn open(path: PathBuf) -> Result<Self> {
+        let path = std::path::absolute(path)?;
         let movie = SwfIndex::open(&path)?;
         let mut histogram: Vec<_> = movie.tag_histogram().into_iter().collect();
         histogram.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
@@ -355,6 +356,18 @@ fn artwork(editor: &SwfEditor, tag: usize) -> Result<Outcome> {
 mod tests {
     use super::*;
     use swf::{Compression, DefineBinaryData, Fixed8, Header, Rectangle, Tag};
+
+    #[test]
+    fn bare_file_name_has_a_browsable_parent() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(".")?;
+        file.write_all(b"FWS\x06\x10\0\0\0\x08\0\0\x18\x01\0\0\0")?;
+        let movie = Document::open(file.path().file_name().ok_or("filename")?.into())?;
+        assert_eq!(
+            movie.path.parent(),
+            Some(std::env::current_dir()?.as_path())
+        );
+        Ok(())
+    }
 
     #[test]
     fn preview_and_save_share_the_staged_movie() -> Result<()> {
