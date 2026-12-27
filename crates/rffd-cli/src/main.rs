@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use rffd_core::{AssetFilter, SwfIndex, Vm, extract_assets, peak_rss_kb};
 use rffd_decompiler::{Limits, SourceOptions};
 use rffd_deobf::DeobfPipeline;
-use rffd_unpack::scan_nested_swfs;
+use rffd_unpack::{UnpackLimits, extract_nested, scan_nested_swfs};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -75,6 +75,22 @@ enum Commands {
         deobfuscate: bool,
         /// Emit machine-readable counts alongside exported files.
         #[arg(long, requires = "output")]
+        json: bool,
+    },
+    /// Validate and extract nested movies without executing ActionScript.
+    Unpack {
+        file: PathBuf,
+        /// New or empty directory for SWFs and manifest.json.
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 1024)]
+        max_movies: usize,
+        /// Aggregate budget in MiB for wrappers, attempted decodes and output.
+        #[arg(long, default_value_t = 256)]
+        max_mib: usize,
+        #[arg(long)]
         json: bool,
     },
     /// Run a self-benchmark on a single SWF file or directory of SWFs and output JSON metrics.
@@ -173,6 +189,44 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 transform: deobfuscate.then_some(&pipeline),
             };
             cmd_decompile(&file, output.as_deref(), avm1, avm2, json, options)
+        }
+        Commands::Unpack {
+            file,
+            output,
+            max_depth,
+            max_movies,
+            max_mib,
+            json,
+        } => {
+            let limits = UnpackLimits {
+                max_depth,
+                max_movies,
+                max_total_bytes: max_mib.saturating_mul(1 << 20),
+                ..UnpackLimits::default()
+            };
+            let report = extract_nested(&SwfIndex::open(file)?, &output, limits)?;
+            let mut out = io::stdout().lock();
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+            } else {
+                let count = report
+                    .movies
+                    .iter()
+                    .filter(|m| m.duplicate_of.is_none())
+                    .count();
+                writeln!(
+                    out,
+                    "Extracted {count} unique movies ({} occurrences, {} bytes); {} issues. Manifest: {}",
+                    report.movies.len(),
+                    report.written_bytes,
+                    report.issues.len(),
+                    output.join("manifest.json").display()
+                )?;
+                if let Some(reason) = report.stopped {
+                    writeln!(out, "Stopped at limit: {reason}")?;
+                }
+            }
+            Ok(())
         }
         Commands::Bench {
             target,

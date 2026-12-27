@@ -1,0 +1,364 @@
+use crate::{UnpackError, blobs, signature};
+use flate2::{Decompress, FlushDecompress, Status, bufread::GzDecoder};
+use rffd_core::{DEFAULT_MAX_DECOMPRESSED_BYTES, SwfIndex};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+};
+use tempfile::NamedTempFile;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct UnpackLimits {
+    pub max_depth: usize,
+    pub max_movies: usize,
+    pub max_candidates: usize,
+    pub max_movie_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+impl Default for UnpackLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 8,
+            max_movies: 1024,
+            max_candidates: 4096,
+            max_movie_bytes: 128 << 20,
+            max_total_bytes: 256 << 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Container {
+    Raw,
+    Zlib,
+    Gzip,
+}
+
+impl Container {
+    pub(super) fn detect(data: &[u8]) -> Self {
+        match data {
+            [0x78, 0x01 | 0x5e | 0x9c | 0xda, ..] => Self::Zlib,
+            [0x1f, 0x8b, 8, ..] => Self::Gzip,
+            _ => Self::Raw,
+        }
+    }
+
+    fn decode(self, input: &[u8], limit: usize, out: &mut Vec<u8>) -> io::Result<usize> {
+        let used = if self == Self::Gzip {
+            let mut stream = input;
+            GzDecoder::new(&mut stream)
+                .take(limit as u64 + 1)
+                .read_to_end(out)?;
+            input.len() - stream.len()
+        } else {
+            let mut decoder = Decompress::new(true);
+            let mut buf = [0; 16384];
+            while out.len() <= limit {
+                let start = decoder.total_in() as usize;
+                let capacity = (limit + 1 - out.len()).min(buf.len());
+                let status = decoder.decompress(
+                    &input[start..],
+                    &mut buf[..capacity],
+                    FlushDecompress::None,
+                )?;
+                let size = decoder.total_out() as usize - out.len();
+                out.extend_from_slice(&buf[..size]);
+                if status == Status::StreamEnd {
+                    break;
+                }
+                if size == 0 && decoder.total_in() as usize == start {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated zlib wrapper",
+                    ));
+                }
+            }
+            decoder.total_in() as usize
+        };
+        if out.len() > limit {
+            return Err(io::Error::other("wrapper expansion limit"));
+        }
+        Ok(used)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Extraction {
+    pub id: usize,
+    pub parent: Option<usize>,
+    pub depth: usize,
+    pub tag_index: usize,
+    pub character_id: u16,
+    pub container: Container,
+    /// Relative to the start of the blob after wrapper decompression.
+    pub offset: usize,
+    pub compression: &'static str,
+    pub version: u8,
+    pub encoded_bytes: usize,
+    pub uncompressed_bytes: usize,
+    pub sha256: String,
+    pub file: String,
+    pub duplicate_of: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Issue {
+    pub parent: Option<usize>,
+    pub tag_index: usize,
+    pub container: Container,
+    pub offset: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Manifest {
+    pub limits: UnpackLimits,
+    pub movies: Vec<Extraction>,
+    pub issues: Vec<Issue>,
+    pub attempts: usize,
+    pub charged_bytes: usize,
+    pub written_bytes: usize,
+    pub stopped: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct Origin {
+    parent: Option<usize>,
+    depth: usize,
+    tag_index: usize,
+    character_id: u16,
+    container: Container,
+}
+
+struct Walker<F> {
+    report: Manifest,
+    seen: HashMap<String, (usize, usize)>,
+    tags_left: usize,
+    visit: F,
+}
+
+impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
+    fn issue(&mut self, origin: Origin, offset: usize, reason: impl ToString) {
+        self.report.issues.push(Issue {
+            parent: origin.parent,
+            tag_index: origin.tag_index,
+            container: origin.container,
+            offset,
+            reason: reason.to_string(),
+        });
+    }
+
+    fn allowance(&mut self) -> Option<usize> {
+        let report = &mut self.report;
+        let limits = report.limits;
+        let remaining = limits.max_total_bytes.saturating_sub(report.charged_bytes);
+        if report.movies.len() >= limits.max_movies {
+            report.stopped = Some("movie count");
+        } else if report.attempts >= limits.max_candidates {
+            report.stopped = Some("candidate count");
+        } else if remaining == 0 {
+            report.stopped = Some("total bytes");
+        }
+        if report.stopped.is_some() {
+            return None;
+        }
+        report.attempts += 1;
+        Some(remaining.min(limits.max_movie_bytes))
+    }
+
+    fn walk(
+        &mut self,
+        index: &SwfIndex,
+        parent: Option<usize>,
+        depth: usize,
+    ) -> Result<(), UnpackError> {
+        for (tag_index, character_id, data) in blobs(index) {
+            if self.report.stopped.is_some() {
+                break;
+            }
+            let mut origin = Origin {
+                parent,
+                depth,
+                tag_index,
+                character_id,
+                container: Container::Raw,
+            };
+            let container = Container::detect(data);
+            if depth > self.report.limits.max_depth {
+                if container != Container::Raw || signature(data, 0).is_some() {
+                    if self.allowance().is_none() {
+                        break;
+                    }
+                    self.issue(origin, 0, "nesting depth limit");
+                }
+                continue;
+            }
+            let mut raw_start = 0;
+            if container != Container::Raw {
+                let Some(limit) = self.allowance() else { break };
+                let mut decoded = Vec::new();
+                origin.container = container;
+                let result = container.decode(&data[..data.len().min(limit)], limit, &mut decoded);
+                self.report.charged_bytes += decoded.len().min(limit);
+                match result {
+                    Ok(used) => {
+                        self.scan(origin, &decoded, 0)?;
+                        raw_start = used;
+                    }
+                    Err(e) => self.issue(origin, 0, e),
+                }
+                origin.container = Container::Raw;
+            }
+            self.scan(origin, data, raw_start)?;
+        }
+        Ok(())
+    }
+
+    fn scan(&mut self, origin: Origin, data: &[u8], mut start: usize) -> Result<(), UnpackError> {
+        while let Some((offset, _)) = signature(data, start) {
+            let Some(limit) = self.allowance() else { break };
+            start = offset + 3;
+            let input = &data[offset..];
+            let Some(head) = input.first_chunk::<8>() else {
+                self.issue(origin, offset, "truncated movie header");
+                break;
+            };
+            let declared = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+            if !(1..=60).contains(&head[3]) || declared < 15 {
+                self.issue(origin, offset, "invalid version or length");
+                continue;
+            }
+            if declared > limit {
+                self.issue(origin, offset, "movie exceeds remaining byte budget");
+                continue;
+            }
+            // Charge failed as well as successful expansion attempts.
+            self.report.charged_bytes += declared;
+            let (child, used) = match SwfIndex::from_prefix(&input[..input.len().min(limit)], limit)
+            {
+                Ok(movie) => movie,
+                Err(e) => {
+                    self.issue(origin, offset, e);
+                    continue;
+                }
+            };
+            self.report.charged_bytes += used.saturating_sub(declared);
+            let Some(left) = self.tags_left.checked_sub(child.tags().len()) else {
+                self.report.stopped = Some("aggregate tag count");
+                break;
+            };
+            self.tags_left = left;
+            start = offset + used;
+            let bytes = &input[..used];
+            let sha256 = format!("{:x}", Sha256::digest(bytes));
+            let id = self.report.movies.len();
+            let prior = self.seen.get(&sha256).copied();
+            let file = match prior {
+                Some((first, _)) => self.report.movies[first].file.clone(),
+                None => format!(
+                    "movie_{id:04}_tag{}_id{}.swf",
+                    origin.tag_index, origin.character_id
+                ),
+            };
+            let entry = Extraction {
+                id,
+                parent: origin.parent,
+                depth: origin.depth,
+                tag_index: origin.tag_index,
+                character_id: origin.character_id,
+                container: origin.container,
+                offset,
+                compression: child.header().compression.as_magic(),
+                version: child.header().version,
+                encoded_bytes: used,
+                uncompressed_bytes: declared,
+                sha256: sha256.clone(),
+                file,
+                duplicate_of: prior.map(|p| p.0),
+            };
+            if prior.is_none() {
+                (self.visit)(&entry, bytes)?;
+                self.report.written_bytes += used;
+            }
+            self.report.movies.push(entry);
+            if prior.is_none_or(|(_, depth)| origin.depth < depth) {
+                self.seen
+                    .insert(sha256, (prior.map_or(id, |p| p.0), origin.depth));
+                self.walk(&child, Some(id), origin.depth + 1)?;
+            }
+            if self.report.stopped.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Call the visitor once per distinct validated movie, in depth-first order.
+pub fn visit_nested(
+    index: &SwfIndex,
+    mut limits: UnpackLimits,
+    visit: impl FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>,
+) -> Result<Manifest, UnpackError> {
+    index.validate_complete()?;
+    limits.max_depth = limits.max_depth.min(24);
+    limits.max_movie_bytes = limits.max_movie_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES);
+    limits.max_candidates = limits.max_candidates.min(65_536);
+    limits.max_total_bytes = limits.max_total_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES);
+    let mut walker = Walker {
+        report: Manifest {
+            limits,
+            movies: Vec::new(),
+            issues: Vec::new(),
+            attempts: 0,
+            charged_bytes: 0,
+            written_bytes: 0,
+            stopped: None,
+        },
+        seen: HashMap::new(),
+        tags_left: 1_000_000,
+        visit,
+    };
+    walker.walk(index, None, 1)?;
+    Ok(walker.report)
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Write validated, unchanged streams under generated names and publish the
+/// manifest last. Never follow or replace a pre-existing destination file.
+pub fn extract_nested(
+    index: &SwfIndex,
+    output: &Path,
+    limits: UnpackLimits,
+) -> Result<Manifest, UnpackError> {
+    fs::create_dir_all(output)?;
+    if fs::read_dir(output)?.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "unpack needs an empty directory",
+        )
+        .into());
+    }
+    let report = visit_nested(index, limits, |entry, bytes| {
+        publish(&output.join(&entry.file), bytes)?;
+        Ok(())
+    })?;
+    publish(
+        &output.join("manifest.json"),
+        &serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(report)
+}

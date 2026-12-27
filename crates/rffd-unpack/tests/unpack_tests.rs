@@ -1,9 +1,171 @@
 use rffd_core::{CompressionKind, SwfIndex};
-use rffd_unpack::{NestedSwfUnpacker, UnpackerPlugin, scan_nested_swfs};
+use rffd_unpack::{
+    Container, NestedSwfUnpacker, UnpackLimits, UnpackerPlugin, extract_nested, scan_nested_swfs,
+    visit_nested,
+};
+use std::{fs, io::Write};
 use swf::{
     Compression as SwfCompression, DefineBinaryData, FileAttributes, Fixed8, Header, Rectangle,
     Tag, Twips,
 };
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn movie(compression: SwfCompression, blobs: &[&[u8]]) -> Result<Vec<u8>> {
+    let header = Header {
+        compression,
+        version: 14,
+        stage_size: Rectangle::default(),
+        frame_rate: Fixed8::from_f32(24.0),
+        num_frames: 1,
+    };
+    let mut tags = Vec::new();
+    for (i, data) in blobs.iter().enumerate() {
+        tags.push(Tag::DefineBinaryData(DefineBinaryData {
+            id: i as u16 + 1,
+            data,
+        }));
+    }
+    tags.push(Tag::ShowFrame);
+    let mut out = Vec::new();
+    swf::write::write_swf(&header, &tags, &mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn recursive_manifest_preserves_streams_and_occurrences() -> Result {
+    let leaf = movie(SwfCompression::Lzma, &[])?;
+    let parent = movie(SwfCompression::Zlib, &[&leaf])?;
+    let mut blob = b"junkFWS\x09\xfe\xff\xff\xff".to_vec();
+    let start = blob.len();
+    blob.extend(&parent);
+    blob.extend(&leaf);
+    blob.extend(b"trailing");
+    let index = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&blob, &parent])?)?;
+    let folder = tempfile::tempdir()?;
+    let report = extract_nested(&index, folder.path(), UnpackLimits::default())?;
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(report.movies.len(), 4);
+    assert_eq!(report.written_bytes, parent.len() + leaf.len());
+    for (i, (bytes, offset, parent_id, duplicate)) in [
+        (&parent, start, None, None),
+        (&leaf, 0, Some(0), None),
+        (&leaf, start + parent.len(), None, Some(1)),
+        (&parent, 0, None, Some(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = &report.movies[i];
+        assert_eq!(
+            (entry.offset, entry.parent, entry.duplicate_of),
+            (offset, parent_id, duplicate)
+        );
+        assert_eq!(&fs::read(folder.path().join(&entry.file))?, bytes);
+        assert_eq!(entry.sha256.len(), 64);
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder.path().join("manifest.json"))?)?;
+    assert_eq!(manifest["movies"][1]["compression"], "ZWS");
+    assert!(extract_nested(&index, folder.path(), UnpackLimits::default()).is_err());
+    Ok(())
+}
+
+#[test]
+fn wrapper_validation_and_limits_are_aggregate() -> Result {
+    use flate2::{
+        Compression,
+        write::{GzEncoder, ZlibEncoder},
+    };
+    let a = movie(SwfCompression::None, &[])?;
+    let b = movie(SwfCompression::Zlib, &[])?;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&a)?;
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+    z.write_all(b"marker")?;
+    z.write_all(&b)?;
+    let z = z.finish()?;
+    let gz = gz.finish()?;
+    let outer = movie(
+        SwfCompression::None,
+        &[&z, &gz, &z[..z.len() - 2], &gz[..gz.len() - 1]],
+    )?;
+    let index = SwfIndex::from_bytes(&outer)?;
+    let mut output = vec![];
+    let report = visit_nested(&index, UnpackLimits::default(), |entry, bytes| {
+        output.push((entry.container, entry.offset, bytes.to_vec()));
+        Ok(())
+    })?;
+    assert_eq!(output, [(Container::Zlib, 6, b), (Container::Gzip, 0, a)]);
+    assert_eq!(report.issues.len(), 2);
+    let report = visit_nested(
+        &index,
+        UnpackLimits {
+            max_total_bytes: 12,
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )?;
+    assert!(report.movies.is_empty() && report.charged_bytes <= 12);
+    let report = visit_nested(
+        &index,
+        UnpackLimits {
+            max_movies: 1,
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )?;
+    assert_eq!(report.movies.len(), 1);
+    assert_eq!(report.stopped, Some("movie count"));
+    Ok(())
+}
+
+#[test]
+fn bad_length_and_fake_headers_do_not_hide_later_siblings() -> Result {
+    let good = movie(SwfCompression::None, &[])?;
+    let mut fake = good.clone();
+    fake[4..8].copy_from_slice(&(2 * good.len() as u32).to_le_bytes());
+    fake.extend(&good);
+    let mut header_spam = b"CWS\x0a\x0f\x00\x00\x00".repeat(100);
+    header_spam.extend(b"FWS");
+    let index = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&fake, &header_spam])?)?;
+    let report = visit_nested(
+        &index,
+        UnpackLimits {
+            max_candidates: 10,
+            ..Default::default()
+        },
+        |_, bytes| {
+            assert_eq!(bytes, good);
+            Ok(())
+        },
+    )?;
+    assert_eq!(report.movies.len(), 1);
+    assert_eq!(report.issues.len(), 9);
+    assert_eq!(report.stopped, Some("candidate count"));
+    Ok(())
+}
+
+#[test]
+fn depth_limit_does_not_leak_grandchildren_as_direct_children() -> Result {
+    let mut data = movie(SwfCompression::None, &[])?;
+    for _ in 0..12 {
+        data = movie(SwfCompression::None, &[&data])?;
+    }
+    let index = SwfIndex::from_bytes(&data)?;
+    let report = visit_nested(
+        &index,
+        UnpackLimits {
+            max_depth: 3,
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )?;
+    assert_eq!(report.movies.len(), 3);
+    assert_eq!(report.issues[0].reason, "nesting depth limit");
+    assert_eq!(NestedSwfUnpacker.unpack(&index)?.len(), 1);
+    Ok(())
+}
 
 #[test]
 fn detects_and_unpacks_nested_swf_in_binary_data() {

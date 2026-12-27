@@ -1,3 +1,9 @@
+//! Static extraction of ordinary SWF streams. No movie scripts are run.
+mod recursive;
+
+pub use recursive::{
+    Container, Extraction, Issue, Manifest, UnpackLimits, extract_nested, visit_nested,
+};
 use rffd_core::{CompressionKind, SwfIndex};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -5,8 +11,17 @@ use thiserror::Error;
 /// Errors returned by static/dynamic unpacker plugins.
 #[derive(Debug, Error)]
 pub enum UnpackError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Invalid(#[from] rffd_core::RffdError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
     #[error("unpacker '{plugin}' failed: {message}")]
-    Failed { plugin: &'static str, message: String },
+    Failed {
+        plugin: &'static str,
+        message: String,
+    },
 }
 
 /// Metadata describing a candidate nested SWF found inside a `DefineBinaryData` tag.
@@ -29,72 +44,71 @@ pub struct UnpackedSwf {
     pub bytes: Vec<u8>,
 }
 
-/// Modular unpacker plugin interface (Phase 4 foundation).
+/// Modular unpacker plugin interface.
 pub trait UnpackerPlugin: Send + Sync {
     fn name(&self) -> &'static str;
     fn can_unpack(&self, index: &SwfIndex) -> bool;
     fn unpack(&self, index: &SwfIndex) -> Result<Vec<UnpackedSwf>, UnpackError>;
 }
 
-/// Scan all `DefineBinaryData` tags (code 87) in an indexed SWF for nested `FWS`/`CWS`/`ZWS`
-/// SWF headers without eagerly decoding other tags.
+fn blobs(index: &SwfIndex) -> impl Iterator<Item = (usize, u16, &[u8])> {
+    index
+        .tags()
+        .iter()
+        .filter(|t| t.code == 87)
+        .filter_map(|tag| {
+            let (header, data) = index.raw_tag_payload(tag.index)?.split_at_checked(6)?;
+            Some((tag.index, u16::from_le_bytes([header[0], header[1]]), data))
+        })
+}
+
+fn signature(data: &[u8], mut offset: usize) -> Option<(usize, CompressionKind)> {
+    while let Some(found) = memchr::memmem::find(data.get(offset + 1..)?, b"WS") {
+        offset += found;
+        match data[offset] {
+            b'F' => return Some((offset, CompressionKind::None)),
+            b'C' => return Some((offset, CompressionKind::Zlib)),
+            b'Z' => return Some((offset, CompressionKind::Lzma)),
+            _ => offset += 2,
+        }
+    }
+    None
+}
+
+/// Lightweight signature hints only. Use `visit_nested` for validated boundaries.
 pub fn scan_nested_swfs(index: &SwfIndex) -> Vec<EmbeddedSwfCandidate> {
     let mut results = Vec::new();
-    for entry in index.tags() {
-        if entry.code != 87 {
-            continue;
-        }
-        let Some(payload) = index.raw_tag_payload(entry.index) else {
-            continue;
-        };
-        // DefineBinaryData layout: 2-byte character_id (LE), 4-byte reserved (0), then raw data.
-        if payload.len() < 6 + 8 {
-            continue;
-        }
-        let character_id = u16::from_le_bytes([payload[0], payload[1]]);
-        let data = &payload[6..];
-
-        for offset in 0..=data.len().saturating_sub(8) {
-            let magic = &data[offset..offset + 3];
-            let compression = match magic {
-                b"FWS" => CompressionKind::None,
-                b"CWS" => CompressionKind::Zlib,
-                b"ZWS" => CompressionKind::Lzma,
-                _ => continue,
+    for (tag_index, character_id, data) in blobs(index) {
+        let mut start = 0;
+        while let Some((offset, compression)) = signature(data, start) {
+            let Some(header) = data[offset..].first_chunk::<8>() else {
+                break;
             };
-            let version = data[offset + 3];
-            // Valid Flash SWF versions are 1..=60.
-            if version == 0 || version > 60 {
-                continue;
-            }
-            let declared_len = u32::from_le_bytes([
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]);
-            // Minimal valid SWF is at least 12 bytes.
-            if declared_len < 12 {
-                continue;
-            }
+            let version = header[3];
+            let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
             let available_bytes = data.len() - offset;
-            // For uncompressed FWS, declared length must not exceed available bytes + slack;
-            // for compressed CWS/ZWS, declared uncompressed length is >= 12.
-            if compression == CompressionKind::None && (declared_len as usize) > available_bytes {
+            start = offset + 3;
+            if !(1..=60).contains(&version)
+                || length < 15
+                || compression == CompressionKind::None && length as usize > available_bytes
+            {
                 continue;
             }
-
             results.push(EmbeddedSwfCandidate {
-                tag_index: entry.index,
+                tag_index,
                 character_id,
                 offset,
                 compression,
                 version,
-                declared_uncompressed_length: declared_len,
+                declared_uncompressed_length: length,
                 available_bytes,
             });
-            // Avoid matching spurious overlapping headers inside the same embedded SWF.
-            break;
+            if results.len() >= 4096 {
+                return results;
+            }
+            if compression == CompressionKind::None {
+                start = offset + length as usize;
+            }
         }
     }
     results
@@ -110,31 +124,27 @@ impl UnpackerPlugin for NestedSwfUnpacker {
     }
 
     fn can_unpack(&self, index: &SwfIndex) -> bool {
-        !scan_nested_swfs(index).is_empty()
+        blobs(index).any(|(_, _, data)| {
+            signature(data, 0).is_some() || Container::detect(data) != Container::Raw
+        })
     }
 
     fn unpack(&self, index: &SwfIndex) -> Result<Vec<UnpackedSwf>, UnpackError> {
-        let candidates = scan_nested_swfs(index);
-        let mut unpacked = Vec::with_capacity(candidates.len());
-        for cand in candidates {
-            let Some(payload) = index.raw_tag_payload(cand.tag_index) else {
-                continue;
-            };
-            if payload.len() < 6 + cand.offset {
-                continue;
-            }
-            let data = &payload[6 + cand.offset..];
-            let slice = if cand.compression == CompressionKind::None {
-                let end = (cand.declared_uncompressed_length as usize).min(data.len());
-                &data[..end]
-            } else {
-                data
-            };
-            unpacked.push(UnpackedSwf {
-                label: format!("binary_{}_tag{}.swf", cand.character_id, cand.tag_index),
-                bytes: slice.to_vec(),
-            });
-        }
+        let mut unpacked = Vec::new();
+        visit_nested(
+            index,
+            UnpackLimits {
+                max_depth: 1,
+                ..UnpackLimits::default()
+            },
+            |entry, bytes| {
+                unpacked.push(UnpackedSwf {
+                    label: entry.file.clone(),
+                    bytes: bytes.to_vec(),
+                });
+                Ok(())
+            },
+        )?;
         Ok(unpacked)
     }
 }

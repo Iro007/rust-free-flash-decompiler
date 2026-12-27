@@ -9,6 +9,11 @@ description = "Static and plugin-based SWF unpacker and nested SWF detector"
 [dependencies]
 rffd-core = { path = "../rffd-core" }
 serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+sha2 = "0.10"
+memchr = "2.7"
+tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

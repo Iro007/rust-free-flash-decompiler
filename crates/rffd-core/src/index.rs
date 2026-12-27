@@ -222,6 +222,11 @@ impl SwfIndex {
             (index, used + 8)
         };
         index.validate_complete()?;
+        if let Some(end) = index.tags.last()
+            && index.body()[end.data_offset..].iter().any(|&b| b != 0)
+        {
+            return Err(RffdError::InvalidMovie("non-padding data after End".into()));
+        }
         Ok((index, consumed))
     }
 
