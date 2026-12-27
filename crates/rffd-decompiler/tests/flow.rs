@@ -143,6 +143,58 @@ fn avm1_uses_end_relative_offsets_and_propagates_constant_pool_values() -> Resul
 }
 
 #[test]
+fn catch_cannot_observe_a_future_register_write() -> Result<()> {
+    for (code, end) in [
+        (&[0xd0, 0x66, 5, 0xd5, 0x47, 0x29, 0xd1, 0x48][..], 4),
+        (&[0x92, 1, 0x47, 0x29, 0xd1, 0x48][..], 2),
+    ] {
+        let raw = abc(
+            code,
+            &[Exception {
+                from: 0,
+                to: end,
+                target: end + 1,
+                ty: 6,
+                name: 7,
+            }],
+        );
+        let ir = lift_avm2(&Abc::parse(&raw)?, 0, &mut Budget::default())?;
+        let before = ir.instructions().find_map(|ins| match ins {
+            I::Local {
+                register: 1, dest, ..
+            } => Some(*dest),
+            _ => None,
+        });
+        assert!(before.is_some());
+        assert!(matches!(ir.instructions().last(), Some(I::Return {value}) if *value == before));
+    }
+    let raw = abc(
+        &[
+            0xd0, 0x66, 5, 0xd5, 0xd0, 0x66, 4, 0xd5, 0x47, 0x29, 0xd1, 0x48,
+        ],
+        &[Exception {
+            from: 0,
+            to: 8,
+            target: 9,
+            ty: 6,
+            name: 7,
+        }],
+    );
+    let ir = lift_avm2(&Abc::parse(&raw)?, 0, &mut Budget::default())?;
+    let writes = ir
+        .instructions()
+        .filter_map(|i| match i {
+            I::Def { expr, dest, .. } if expr.op == Operation::Store(1) => Some(*dest),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(ir.instructions().any(|i| matches!(i,
+        I::Phi {location: Location::Register(1), incoming, ..}
+        if incoming.len() == 2 && incoming[1].1 == writes[0] && incoming.iter().all(|&(_, v)| v != writes[1]))));
+    Ok(())
+}
+
+#[test]
 fn enumeration_body_and_back_edge_use_advanced_registers() -> Result<()> {
     let ir = lift(&[
         0x24, 0, 0xd6, 0x32, 1, 2, 0x12, 8, 0, 0, 0xd1, 0xd2, 0x23, 0x29, 0x10, 0xf1, 255, 255,

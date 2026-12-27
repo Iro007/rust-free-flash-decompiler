@@ -20,10 +20,59 @@ pub struct LinearCfgBuilder;
 #[derive(Debug)]
 enum Flow {
     Next,
+    RegisterWrite,
     Stop,
     Jump(usize),
     Test { target: usize, on_true: bool },
     Switch { default: usize, cases: Vec<usize> },
+}
+
+fn may_throw(op: &Op) -> bool {
+    use Code::*;
+    !matches!(
+        op.code,
+        Nop | Label
+            | Debug
+            | DebugFile
+            | DebugLine
+            | Bkpt
+            | BkptLine
+            | Timestamp
+            | PushNull
+            | PushUndefined
+            | PushTrue
+            | PushFalse
+            | PushByte
+            | PushShort
+            | PushNaN
+            | PushInt
+            | PushUint
+            | PushDouble
+            | PushString
+            | Pop
+            | Swap
+            | Dup
+            | PopScope
+            | GetLocal
+            | GetLocal0
+            | GetLocal1
+            | GetLocal2
+            | GetLocal3
+            | Kill
+            | SetLocal
+            | SetLocal0
+            | SetLocal1
+            | SetLocal2
+            | SetLocal3
+            | Jump
+            | IfFalse
+            | IfTrue
+            | IfStrictEq
+            | IfStrictNe
+            | ReturnVoid
+            | StrictEquals
+            | Not
+    )
 }
 
 fn invalid(message: impl Into<String>) -> DecompileError {
@@ -49,9 +98,34 @@ impl Layout {
         budget: &mut Budget,
     ) -> Result<Self> {
         let mut flows = Vec::with_capacity(ops.len());
+        let mut protected = exceptions
+            .iter()
+            .map(|e| (e.from, e.to))
+            .collect::<Vec<_>>();
+        protected.sort_unstable();
+        let mut regions = protected.into_iter().peekable();
+        let mut protected_until = 0;
         for op in ops {
+            while let Some((_, end)) = regions.next_if(|&(from, _)| from <= op.offset) {
+                protected_until = protected_until.max(end);
+            }
             let target = || op.target().ok_or_else(|| invalid("invalid AVM2 jump"));
             let flow = match op.code {
+                Code::SetLocal
+                | Code::SetLocal0
+                | Code::SetLocal1
+                | Code::SetLocal2
+                | Code::SetLocal3
+                | Code::Kill
+                | Code::IncLocal
+                | Code::IncLocalI
+                | Code::DecLocal
+                | Code::DecLocalI
+                | Code::HasNext2
+                    if op.offset < protected_until =>
+                {
+                    Flow::RegisterWrite
+                }
                 Code::ReturnValue | Code::ReturnVoid | Code::Throw => Flow::Stop,
                 Code::Jump => Flow::Jump(target()?),
                 Code::LookupSwitch => {
@@ -73,7 +147,15 @@ impl Layout {
             };
             flows.push((op.offset, flow));
         }
-        Self::build(&flows, end, exceptions, budget)
+        let mut layout = Self::build(&flows, end, exceptions, budget)?;
+        for (block, range) in layout.cfg.blocks.iter_mut().zip(&layout.ranges) {
+            if !ops[range.clone()].iter().any(may_throw) {
+                block
+                    .successors
+                    .retain(|(_, k)| *k != EdgeKind::ExceptionHandler);
+            }
+        }
+        Ok(layout)
     }
 
     pub fn avm1(block: &ActionBlock<'_>, budget: &mut Budget) -> Result<Self> {
@@ -151,7 +233,7 @@ impl Layout {
                         target(case)?;
                     }
                 }
-                Flow::Stop => {}
+                Flow::Stop | Flow::RegisterWrite => {}
             }
             if let Some((at, _)) = flows.get(i + 1) {
                 target(*at)?;
@@ -208,8 +290,10 @@ impl Layout {
             let next = BlockId(block.id.0 + 1);
             let edges = &mut block.successors;
             match &flows[range.end - 1].1 {
-                Flow::Next if next.0 < count => edges.push((next, EdgeKind::Fallthrough)),
-                Flow::Next | Flow::Stop => {}
+                Flow::Next | Flow::RegisterWrite if next.0 < count => {
+                    edges.push((next, EdgeKind::Fallthrough))
+                }
+                Flow::Next | Flow::RegisterWrite | Flow::Stop => {}
                 Flow::Jump(at) => edges.push((offsets[at], EdgeKind::UnconditionalJump)),
                 Flow::Test { target, on_true } => {
                     let branch = offsets[target];

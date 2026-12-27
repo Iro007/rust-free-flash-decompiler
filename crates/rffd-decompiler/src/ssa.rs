@@ -271,6 +271,7 @@ pub(crate) fn build(
         ps.retain(|&p| dom.dominates(cfg.entry, p));
     }
     let mut ends = vec![None::<State>; cfg.blocks.len()];
+    let mut exceptional = vec![None::<State>; cfg.blocks.len()];
     let mut frame = Frame {
         budget,
         state: State::default(),
@@ -305,7 +306,12 @@ pub(crate) fn build(
         frame.offset = block.start_offset;
         let handler = handlers.get(&id);
         if id != cfg.entry {
-            let Some(initial) = pred[i].iter().find_map(|p| ends[p.0].as_ref()) else {
+            let incoming = if handler.is_some() {
+                &exceptional
+            } else {
+                &ends
+            };
+            let Some(initial) = pred[i].iter().find_map(|p| incoming[p.0].as_ref()) else {
                 return Err(DecompileError::CfgError("no dominating predecessor".into()));
             };
             let width = initial.registers.len() + initial.stack.len() + initial.scopes.len();
@@ -313,16 +319,21 @@ pub(crate) fn build(
                 .budget
                 .spend((width + 1).saturating_mul(pred[i].len()))?;
             frame.state = initial.clone();
-            if handler.is_some() {
-                frame.state.stack.clear();
-                frame.state.scopes.clear();
-            }
             if pred[i].len() > 1 {
                 frame.begin_join()?;
             }
             if let Some((name, ty)) = handler {
                 frame.value(O::Caught(name.clone()), vec![], ty.clone())?;
             }
+        }
+        // Protected blocks end at each local write. If an instruction throws,
+        // that final write has not committed and the operand stack is discarded.
+        if block.successor(EdgeKind::ExceptionHandler).is_some() {
+            frame.budget.spend(frame.state.registers.len())?;
+            exceptional[i] = Some(State {
+                registers: frame.state.registers.clone(),
+                ..State::default()
+            });
         }
         translate(&mut frame, ranges[i].clone(), &block.successors)?;
         block.instructions = std::mem::take(&mut frame.instructions);
@@ -334,8 +345,13 @@ pub(crate) fn build(
             continue;
         }
         let mut dimensions = None;
+        let inputs = if handlers.contains_key(&id) {
+            &exceptional
+        } else {
+            &ends
+        };
         for &p in &pred[id.0] {
-            let Some(state) = &ends[p.0] else { continue };
+            let Some(state) = &inputs[p.0] else { continue };
             let sizes = (state.stack.len(), state.scopes.len());
             if !handlers.contains_key(&id)
                 && dimensions.replace(sizes).is_some_and(|dims| dims != sizes)
