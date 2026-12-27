@@ -699,10 +699,20 @@ fn disassemble_avm2_code(code: &[u8], cpool: &ConstantPool) -> (Vec<Instruction>
                 let argc = r.read_u30()?;
                 Ok(("constructprop", format!("{mn}, argc={argc}")))
             }
+            0x4B => {
+                let mn = cpool.multiname(r.read_u30()?);
+                let argc = r.read_u30()?;
+                Ok(("callsuperid", format!("{mn}, argc={argc}")))
+            }
             0x4C => {
                 let mn = cpool.multiname(r.read_u30()?);
                 let argc = r.read_u30()?;
                 Ok(("callproplex", format!("{mn}, argc={argc}")))
+            }
+            0x4D => {
+                let mn = cpool.multiname(r.read_u30()?);
+                let argc = r.read_u30()?;
+                Ok(("callinterface", format!("{mn}, argc={argc}")))
             }
             0x4E => {
                 let mn = cpool.multiname(r.read_u30()?);
@@ -734,8 +744,11 @@ fn disassemble_avm2_code(code: &[u8], cpool: &ConstantPool) -> (Vec<Instruction>
             0x64 => Ok(("getglobalscope", String::new())),
             0x65 => Ok(("getscopeobject", format!("{}", r.read_u8()?))),
             0x66 => Ok(("getproperty", cpool.multiname(r.read_u30()?))),
+            0x67 => Ok(("getouterscope", format!("{}", r.read_u30()?))),
             0x68 => Ok(("initproperty", cpool.multiname(r.read_u30()?))),
+            0x69 => Ok(("setpropertylate", String::new())),
             0x6A => Ok(("deleteproperty", cpool.multiname(r.read_u30()?))),
+            0x6B => Ok(("deletepropertylate", String::new())),
             0x6C => Ok(("getslot", format!("slot#{}", r.read_u30()?))),
             0x6D => Ok(("setslot", format!("slot#{}", r.read_u30()?))),
             0x6E => Ok(("getglobalslot", format!("slot#{}", r.read_u30()?))),
@@ -757,6 +770,7 @@ fn disassemble_avm2_code(code: &[u8], cpool: &ConstantPool) -> (Vec<Instruction>
             0x85 => Ok(("coerce_s", String::new())),
             0x86 => Ok(("astype", cpool.multiname(r.read_u30()?))),
             0x87 => Ok(("astypelate", String::new())),
+            0x88 => Ok(("coerce_u", String::new())),
             0x89 => Ok(("coerce_o", String::new())),
             0x90 => Ok(("negate", String::new())),
             0x91 => Ok(("increment", String::new())),
@@ -813,6 +827,7 @@ fn disassemble_avm2_code(code: &[u8], cpool: &ConstantPool) -> (Vec<Instruction>
             0xF0 => Ok(("debugline", format!("line={}", r.read_u30()?))),
             0xF1 => Ok(("debugfile", format!("{:?}", cpool.string(r.read_u30()?)))),
             0xF2 => Ok(("bkptline", format!("line={}", r.read_u30()?))),
+            0xF3 => Ok(("timestamp", String::new())),
             other => Err(format!(
                 "unknown/invalid AVM2 opcode 0x{other:02x} at offset 0x{offset:x}"
             )),
