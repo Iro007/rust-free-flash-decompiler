@@ -319,14 +319,24 @@ impl Writer<'_> {
                     for (label, target) in arms {
                         groups.entry(target).or_default().push(label);
                     }
-                    for (target, labels) in groups {
+                    let mut groups = groups.into_iter().peekable();
+                    while let Some((target, labels)) = groups.next() {
                         for label in labels {
                             self.line(
                                 depth + 1,
                                 &label.map_or_else(|| "default:".into(), |v| format!("case {v}:")),
                             )?;
                         }
-                        if self.edge(id, target, join.or(stop), depth + 2)? {
+                        let end = join.or(stop);
+                        // Fall through only when all paths enter the adjacent arm
+                        // and that arm has no dispatch-only phi assignments.
+                        let next = groups.peek().map(|&(to, _)| to).filter(|&to| {
+                            Some(target) != end
+                                && Some(to) != end
+                                && self.post.dominates(to, target)
+                                && !self.plan.moves.contains_key(&(id, to))
+                        });
+                        if self.edge(id, target, next.or(end), depth + 2)? && next.is_none() {
                             self.line(depth + 2, "break;")?;
                         }
                     }
@@ -572,6 +582,10 @@ impl Writer<'_> {
             self.sequence(r.handler, join, depth + 1)?;
         }
         self.line(depth, "}")?;
+        if join.is_none() && self.plan.vm == Vm::Avm2 {
+            // Strict ASC still expects a terminal after all-returning handlers.
+            self.line(depth, "throw new Error(\"Unreachable try exit\");")?;
+        }
         Ok(join)
     }
 

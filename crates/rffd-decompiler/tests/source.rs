@@ -41,6 +41,23 @@ fn joins_loops_and_switches_use_structured_syntax() -> Result<()> {
 }
 
 #[test]
+fn switch_falls_through_to_the_next_arm_without_dispatch() -> Result<()> {
+    let text = source(&[
+        0x24, 0, 0xd6, 0xd1, 0x1b, 19, 0, 0, 1, 11, 0, 0, 13, 0, 0, 0xc2, 2, 0xc2, 2, 0x10, 2, 0,
+        0, 0xc3, 2, 0xd2, 0x48,
+    ])?;
+    let first_arm = text
+        .split_once("case 0:")
+        .and_then(|(_, rest)| rest.split_once("case 1:"));
+    assert!(
+        first_arm.is_some_and(|(arm, _)| arm.contains("local2") && !arm.contains("break;")),
+        "{text}"
+    );
+    assert!(!text.contains("__rffd_pc"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn increment_converts_dynamic_strings_before_adding() -> Result<()> {
     assert_eq!(source(&[0x2c, 3, 0x91, 0x48])?, "return +\"n\" + 1;\n");
     assert_eq!(
@@ -158,6 +175,7 @@ fn method_signature_catch_and_limits_are_local() {
         text.contains("function method_0(n:int):int") && text.contains("catch (failure:Error)"),
         "{text}"
     );
+    assert!(text.contains("Unreachable try exit"), "{text}");
     let report = SourceOptions {
         limits: Limits {
             timeout: Duration::ZERO,
