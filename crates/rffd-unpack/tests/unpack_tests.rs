@@ -148,6 +148,72 @@ fn zlib_window_sizes_are_not_fixed_to_32k() -> Result {
 }
 
 #[test]
+fn first_gzip_movie_has_priority_over_later_members() -> Result {
+    use flate2::{Compression, write::GzEncoder};
+    let first = movie(SwfCompression::None, &[&[0; 256]])?;
+    let mut blob = Vec::new();
+    for part in [&first[..], &[0; 2048]] {
+        let mut gz = GzEncoder::new(&mut blob, Compression::default());
+        gz.write_all(part)?;
+        gz.finish()?;
+    }
+    let index = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&blob])?)?;
+    for (max_candidates, max_total_bytes, stop) in [
+        (2, 8192, "candidate count"),
+        (10, 2 * first.len(), "total bytes"),
+    ] {
+        let limits = UnpackLimits {
+            max_candidates,
+            max_total_bytes,
+            ..Default::default()
+        };
+        let report = visit_nested(&index, limits, |_, child| {
+            assert_eq!(child, first);
+            Ok(())
+        })?;
+        assert_eq!(report.movies.len(), 1);
+        assert_eq!(report.stopped, Some(stop));
+        assert_eq!(report.charged_bytes, 2 * first.len());
+        assert_eq!(report.attempts, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn gzip_member_boundaries_preserve_partial_headers_and_movies() -> Result {
+    use flate2::{Compression, write::GzEncoder};
+    let sibling = movie(SwfCompression::None, &[])?;
+    for kind in [
+        SwfCompression::None,
+        SwfCompression::Zlib,
+        SwfCompression::Lzma,
+    ] {
+        let inner = movie(kind, &[])?;
+        for split in 0..=inner.len() {
+            let mut blob = Vec::new();
+            for part in [&sibling[..], &inner[..split], &inner[split..], &sibling] {
+                let mut gz = GzEncoder::new(&mut blob, Compression::default());
+                gz.write_all(part)?;
+                gz.finish()?;
+            }
+            let index = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&blob])?)?;
+            let report = visit_nested(&index, UnpackLimits::default(), |_, _| Ok(()))?;
+            assert!(
+                report.issues.is_empty(),
+                "{kind:?} at {split}: {:?}",
+                report.issues
+            );
+            assert_eq!(
+                report.movies.iter().map(|m| m.offset).collect::<Vec<_>>(),
+                [0, sibling.len(), sibling.len() + inner.len()],
+                "{kind:?} at {split}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gzip_members_share_a_stream_and_leave_a_raw_trailer() -> Result {
     use flate2::{Compression, write::GzEncoder};
     let a = movie(SwfCompression::Zlib, &[])?;

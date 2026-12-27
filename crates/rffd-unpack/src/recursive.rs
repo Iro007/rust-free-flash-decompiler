@@ -1,6 +1,6 @@
 use crate::{UnpackError, blobs, signature};
 use flate2::{Decompress, FlushDecompress, Status, bufread::GzDecoder};
-use rffd_core::{DEFAULT_MAX_DECOMPRESSED_BYTES, SwfIndex};
+use rffd_core::{CompressionKind, DEFAULT_MAX_DECOMPRESSED_BYTES, RffdError, SwfIndex};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -208,6 +208,7 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
             let mut raw_start = 0;
             if container != Container::Raw {
                 let mut decoded = Vec::new();
+                let mut cursor = 0;
                 origin.container = container;
                 while let Some(limit) = self.allowance() {
                     let prior = decoded.len();
@@ -224,26 +225,36 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                             break;
                         }
                     }
-                    // A single movie may span several gzip members.
                     if container != Container::Gzip
                         || Container::detect(&data[raw_start..]) != Container::Gzip
                     {
                         break;
                     }
+                    // Visit complete movies before another member spends their budget.
+                    cursor = self.scan(origin, &decoded, cursor, true)?;
                 }
-                self.scan(origin, &decoded, 0)?;
+                self.scan(origin, &decoded, cursor, false)?;
                 origin.container = Container::Raw;
             }
-            self.scan(origin, data, raw_start)?;
+            self.scan(origin, data, raw_start, false)?;
         }
         Ok(())
     }
 
-    fn scan(&mut self, origin: Origin, data: &[u8], mut start: usize) -> Result<(), UnpackError> {
-        while let Some((offset, _)) = signature(data, start) {
+    fn scan(
+        &mut self,
+        origin: Origin,
+        data: &[u8],
+        mut start: usize,
+        more: bool,
+    ) -> Result<usize, UnpackError> {
+        while let Some((offset, kind)) = signature(data, start) {
+            let input = &data[offset..];
+            if more && input.len() < 8 {
+                return Ok(offset);
+            }
             let Some(limit) = self.allowance() else { break };
             start = offset + 3;
-            let input = &data[offset..];
             let Some(head) = input.first_chunk::<8>() else {
                 self.issue(origin, offset, "truncated movie header");
                 break;
@@ -257,11 +268,29 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                 self.issue(origin, offset, "movie exceeds remaining byte budget");
                 continue;
             }
+            // No inflation work is necessary to recognize split FWS/ZWS records.
+            if more
+                && match kind {
+                    CompressionKind::None => input.len() < declared,
+                    CompressionKind::Lzma => input[8..].first_chunk::<4>().is_none_or(|bytes| {
+                        input.len() < (u32::from_le_bytes(*bytes) as usize).saturating_add(17)
+                    }),
+                    CompressionKind::Zlib => false,
+                }
+            {
+                self.report.attempts -= 1;
+                return Ok(offset);
+            }
             // Charge failed as well as successful expansion attempts.
             self.report.charged_bytes += declared;
             let (child, used) = match SwfIndex::from_prefix(&input[..input.len().min(limit)], limit)
             {
                 Ok(movie) => movie,
+                Err(RffdError::Truncated { .. })
+                    if more && kind == CompressionKind::Zlib && input.len() < limit =>
+                {
+                    return Ok(offset);
+                }
                 Err(e) => {
                     self.issue(origin, offset, e);
                     continue;
@@ -315,7 +344,8 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                 break;
             }
         }
-        Ok(())
+        // Keep a possible one- or two-byte signature prefix across the boundary.
+        Ok(start.max(data.len().saturating_sub(2)))
     }
 }
 
