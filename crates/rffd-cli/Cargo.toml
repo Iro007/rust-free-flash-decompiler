@@ -16,6 +16,7 @@ path = "../../benches/gen_corpus.rs"
 
 [dependencies]
 rffd-core = { path = "../rffd-core" }
+rffd-decompiler = { path = "../rffd-decompiler" }
 rffd-unpack = { path = "../rffd-unpack" }
 clap.workspace = true
 serde.workspace = true

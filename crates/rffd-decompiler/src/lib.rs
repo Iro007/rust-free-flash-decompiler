@@ -1,16 +1,24 @@
 //! Lazy bytecode lifting, control-flow analysis and ActionScript recovery.
 mod cfg;
+mod emit;
+mod expr;
 mod ir;
 mod legacy;
 mod lift;
 mod names;
+mod patterns;
+mod source;
+mod source_abc;
 mod ssa;
+mod structure;
 
 pub use cfg::{CfgBuilder, Dominance, LinearCfgBuilder};
+pub use emit::ActionScript;
 pub use ir::*;
 pub use legacy::lift_avm1;
 pub use lift::{lift_avm2, lift_body};
 pub use names::{identifier, type_name};
+pub use source::{Diagnostic, SourceFile, SourceOptions, SourceReport};
 pub use ssa::{infer_types, simplify_phis};
 
 use serde::{Deserialize, Serialize};

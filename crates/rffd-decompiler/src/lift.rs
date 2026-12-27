@@ -310,9 +310,14 @@ impl<'a> Context<'a> {
             }
             C::Kill => f.kill(a)?,
             C::PushScope | C::PushWith => {
-                if code == C::PushWith {
-                    f.effect(O::PushWith, vec![f.peek()?]);
-                }
+                f.effect(
+                    if code == C::PushWith {
+                        O::PushWith
+                    } else {
+                        O::PushScope
+                    },
+                    vec![f.peek()?],
+                );
                 f.push_scope()?;
             }
             C::PopScope => {
@@ -450,7 +455,7 @@ impl<'a> Context<'a> {
                 } else {
                     identifier(pool.parts(exc.name)?.1)
                 };
-                f.value(O::Caught(name), vec![], Type::Object)?;
+                f.value(O::CatchScope(name), vec![], Type::Object)?;
             }
             C::Call | C::Construct | C::ConstructSuper | C::ApplyType => {
                 let n = a as usize;

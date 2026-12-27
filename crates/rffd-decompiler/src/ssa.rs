@@ -164,16 +164,30 @@ impl Frame<'_> {
     }
 
     pub fn store(&mut self, reg: u32, value: SsaValue) -> Result<()> {
-        self.register(reg)?;
+        self.snapshot(reg)?;
         let dest = self.def(O::Store(reg), vec![value], Type::Any)?;
         self.state.registers[reg as usize] = dest;
         Ok(())
     }
 
     pub fn kill(&mut self, reg: u32) -> Result<()> {
-        self.register(reg)?;
+        self.snapshot(reg)?;
         let dest = self.def(O::Kill(reg), vec![], Type::Any)?;
         self.state.registers[reg as usize] = dest;
+        Ok(())
+    }
+
+    fn snapshot(&mut self, reg: u32) -> Result<()> {
+        let previous = self.register(reg)?;
+        self.budget.spend(self.state.stack.len())?;
+        if self.state.stack.contains(&previous) {
+            let old = self.def(O::Copy, vec![previous], Type::Any)?;
+            for slot in &mut self.state.stack {
+                if *slot == previous {
+                    *slot = old;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -393,12 +407,26 @@ pub fn simplify_phis(ir: &mut MethodIr, budget: &mut Budget) -> Result<usize> {
         return Err(DecompileError::Limit("values"));
     }
     let mut replace = (0..n as u32).map(SsaValue).collect::<Vec<_>>();
+    let mut aliases = vec![None; n];
+    for ins in ir.instructions() {
+        if let I::Def { dest, expr, .. } = ins
+            && matches!(expr.op, O::Store(_) | O::Copy)
+        {
+            aliases[dest.index()] = expr.args.first().copied();
+        }
+    }
     let mut removed = 0;
     loop {
         let mut changed = 0;
         for ins in ir.instructions() {
             budget.spend(1)?;
-            let I::Phi { dest, incoming, .. } = ins else {
+            let I::Phi {
+                dest,
+                incoming,
+                location,
+                ..
+            } = ins
+            else {
                 continue;
             };
             if replace[dest.index()] != *dest {
@@ -410,9 +438,16 @@ pub fn simplify_phis(ir: &mut MethodIr, budget: &mut Budget) -> Result<usize> {
                 let Some(mut value) = replace.get(arg.index()).copied() else {
                     return Err(DecompileError::Invalid("phi input".into()));
                 };
-                while replace[value.index()] != value {
+                // A catch often restores an activation from a saved local.
+                // Both paths still refer to the very same scope object.
+                while replace[value.index()] != value
+                    || matches!(location, Location::Scope(_)) && aliases[value.index()].is_some()
+                {
                     budget.spend(1)?;
-                    value = replace[value.index()];
+                    value = aliases[value.index()].unwrap_or(replace[value.index()]);
+                    if value.index() >= n {
+                        return Err(DecompileError::Invalid("bad scope alias".into()));
+                    }
                 }
                 if value == *dest {
                     continue;

@@ -1,12 +1,14 @@
 use clap::{Parser, Subcommand};
 use rffd_core::{AssetFilter, SwfIndex, Vm, extract_assets, peak_rss_kb};
+use rffd_decompiler::{Limits, SourceOptions};
 use rffd_unpack::scan_nested_swfs;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -53,6 +55,23 @@ enum Commands {
         /// Include only AVM2 (AS3/ABC) scripts.
         #[arg(long)]
         avm2: bool,
+    },
+    /// Recover ActionScript source, isolating malformed methods as annotated stubs.
+    Decompile {
+        file: PathBuf,
+        /// Write one .as file per source unit; otherwise print source.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        avm1: bool,
+        #[arg(long)]
+        avm2: bool,
+        /// Wall-clock budget for each method.
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+        /// Emit machine-readable counts alongside exported files.
+        #[arg(long, requires = "output")]
+        json: bool,
     },
     /// Run a self-benchmark on a single SWF file or directory of SWFs and output JSON metrics.
     Bench {
@@ -104,6 +123,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -125,6 +151,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             avm1,
             avm2,
         } => cmd_disasm(&file, output.as_deref(), avm1, avm2),
+        Commands::Decompile {
+            file,
+            output,
+            avm1,
+            avm2,
+            timeout_ms,
+            json,
+        } => {
+            let options = SourceOptions {
+                limits: Limits {
+                    timeout: Duration::from_millis(timeout_ms),
+                    ..Limits::default()
+                },
+                transform: None,
+            };
+            cmd_decompile(&file, output.as_deref(), avm1, avm2, json, options)
+        }
         Commands::Bench {
             target,
             runs,
@@ -272,7 +315,7 @@ fn cmd_disasm(
         if let Some(dir) = output {
             fs::write(dir.join(format!("{prefix}_{}.pcode", script.stem)), text)?;
         } else {
-            print!("{text}");
+            write!(io::stdout().lock(), "{text}")?;
         }
     }
 
@@ -280,6 +323,82 @@ fn cmd_disasm(
         println!(
             "Disassembled {script_count} script tag(s) -> {} (isolated faults: {isolated_errors})",
             dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_decompile(
+    file: &Path,
+    output: Option<&Path>,
+    avm1: bool,
+    avm2: bool,
+    json: bool,
+    options: SourceOptions<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let index = SwfIndex::open(file)?;
+    let (mut files, mut methods, mut errors, mut warnings) = (0usize, 0usize, 0usize, 0usize);
+    for result in index.scripts() {
+        let script = match result {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[rffd-error] {e}");
+                errors += 1;
+                continue;
+            }
+        };
+        let vm = match script.vm {
+            Vm::Avm1 if avm1 || !avm2 => "avm1",
+            Vm::Avm2 if avm2 || !avm1 => "avm2",
+            _ => continue,
+        };
+        let report = options.decompile(&script);
+        methods += report.methods;
+        errors += report.errors;
+        for diagnostic in &report.diagnostics {
+            let level = if diagnostic.error {
+                "error"
+            } else {
+                warnings += 1;
+                "warning"
+            };
+            let at = diagnostic
+                .method
+                .map_or_else(String::new, |i| format!(" method #{i}"));
+            eprintln!("[rffd-{level}] {}{at}: {}", script.stem, diagnostic.message);
+        }
+        for (i, unit) in report.files.into_iter().enumerate() {
+            files += 1;
+            if let Some(base) = output {
+                let dir = base
+                    .join(format!("{vm}_{}", script.stem))
+                    .join(i.to_string());
+                fs::create_dir_all(&dir)?;
+                let name = if unit.name.len() <= 200 {
+                    unit.name
+                } else {
+                    format!("unit_{i}")
+                };
+                fs::write(dir.join(format!("{name}.as")), unit.source)?;
+            } else {
+                writeln!(
+                    io::stdout().lock(),
+                    "// {} / {}\n{}",
+                    script.stem,
+                    unit.name,
+                    unit.source
+                )?;
+            }
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"files":files,"methods":methods,"errors":errors,"warnings":warnings})
+        );
+    } else if output.is_some() {
+        println!(
+            "Recovered {files} source units; methods={methods} errors={errors} warnings={warnings}"
         );
     }
     Ok(())
@@ -323,10 +442,7 @@ fn cmd_bench(
         let nested_count = scan_nested_swfs(&idx).len();
 
         let (export_median_ms, extracted_total, errors) = if let Some(base_out) = export_dir {
-            let stem = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("swf");
+            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("swf");
             let out_sub = base_out.join(stem);
             let mut exp_times = Vec::with_capacity(runs);
             let mut last_count = 0usize;

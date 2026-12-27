@@ -417,6 +417,7 @@ fn invalid_targets_depth_and_stack_merges_fail_locally() -> Result<()> {
 
 #[test]
 fn arbitrary_operands_do_not_panic() -> Result<()> {
+    use rffd_decompiler::{ActionScript, Decompiler};
     for opcode in 0..=255 {
         for args in [[0, 0, 0, 0], [1, 0, 0, 1], [255, 255, 255, 63]] {
             let mut bytes = vec![0xd1, 0xd1, 0xd1, 0xd1, opcode];
@@ -424,10 +425,15 @@ fn arbitrary_operands_do_not_panic() -> Result<()> {
             bytes.push(0x47);
             if let Ok(ir) = lift(&bytes) {
                 ir.validate()?;
+                let _ = ActionScript::default().decompile(&ir);
             }
             let blocks = action_blocks(&bytes[4..], 8, "x");
             if let Ok(ir) = lift_avm1(&blocks, 0, 8, &mut Budget::default()) {
                 ir.validate()?;
+                let _ = ActionScript {
+                    vm: rffd_core::Vm::Avm1,
+                }
+                .decompile(&ir);
             }
         }
     }
