@@ -187,6 +187,33 @@ fn edits_validate_images_and_shapes_and_retain_target_ids() -> Result<(), Box<dy
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
     let mut editor = SwfEditor::new(SwfIndex::from_bytes(&build_test_swf(SwfCompression::None))?);
     assert!(editor.replace(1, &[1, 2, 3]).is_err());
+    let Tag::DefineShape(mut shape) = editor.decode_tag(1)? else {
+        return Err("missing shape".into());
+    };
+    for bitmap in [404, 2, u16::MAX] {
+        shape.styles.fill_styles[0] = FillStyle::Bitmap {
+            id: bitmap,
+            is_smoothed: true,
+            is_repeating: true,
+            matrix: swf::Matrix::IDENTITY,
+        };
+        let mut bytes = Vec::new();
+        swf::write::write_swf(
+            &Header {
+                version: 10,
+                compression: SwfCompression::None,
+                stage_size: Rectangle::default(),
+                frame_rate: Fixed8::from_f32(12.),
+                num_frames: 1,
+            },
+            &[Tag::DefineShape(shape.clone())],
+            &mut bytes,
+        )?;
+        let donor = SwfIndex::from_bytes(&bytes)?;
+        let imported = editor.replace(1, donor.raw_tag_payload(0).ok_or("donor shape")?);
+        assert_eq!(imported.is_ok(), bitmap != 404, "bitmap {bitmap}");
+    }
+    editor.revert(1);
     assert!(editor.replace(2, b"not a bitmap").is_err());
     let mut png = Vec::new();
     PngEncoder::new(&mut png).write_image(

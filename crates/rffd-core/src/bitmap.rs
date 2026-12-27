@@ -78,6 +78,10 @@ impl<'a> BitmapLibrary<'a> {
         }
     }
 
+    pub fn contains(&self, id: u16) -> bool {
+        self.ids.contains_key(&id)
+    }
+
     pub fn get(&self, id: u16) -> Result<Bitmap<'a>, RffdError> {
         let tag = self
             .ids

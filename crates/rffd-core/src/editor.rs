@@ -144,7 +144,7 @@ fn image_payload(id: &[u8], bytes: &[u8], version: u8) -> Result<(u16, Vec<u8>)>
     Ok((36, encoder.finish()?))
 }
 
-fn validate_shape(bytes: &[u8], code: u16, version: u8) -> Result<()> {
+fn validate_shape(bytes: &[u8], code: u16, movie: &SwfIndex) -> Result<()> {
     let shape_version = match code {
         2 => 1,
         22 => 2,
@@ -152,17 +152,44 @@ fn validate_shape(bytes: &[u8], code: u16, version: u8) -> Result<()> {
         83 => 4,
         _ => return Err(invalid("expected a shape")),
     };
-    std::panic::catch_unwind(|| {
-        let mut reader = swf::read::Reader::new(bytes, version);
-        reader
+    let shape = std::panic::catch_unwind(|| {
+        let mut reader = swf::read::Reader::new(bytes, movie.header().version);
+        let shape = reader
             .read_define_shape(shape_version)
             .map_err(|e| invalid(e.to_string()))?;
         if !reader.get_ref().is_empty() {
             return Err(invalid("trailing shape bytes"));
         }
-        Ok(())
+        Ok(shape)
     })
-    .map_err(|_| invalid("malformed shape"))?
+    .map_err(|_| invalid("malformed shape"))??;
+    let mut library = None;
+    let styles =
+        std::iter::once(&shape.styles).chain(shape.shape.iter().filter_map(
+            |record| match record {
+                swf::ShapeRecord::StyleChange(change) => change.new_styles.as_ref(),
+                _ => None,
+            },
+        ));
+    for style in styles {
+        let fills = style
+            .fill_styles
+            .iter()
+            .chain(style.line_styles.iter().map(|line| line.fill_style()));
+        for fill in fills {
+            if let swf::FillStyle::Bitmap { id, .. } = fill
+                && *id != u16::MAX
+                && !library
+                    .get_or_insert_with(|| BitmapLibrary::new(movie))
+                    .contains(*id)
+            {
+                return Err(invalid(format!(
+                    "missing bitmap character {id} in target movie"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn record(code: u16, payload: &[u8], long: bool) -> Vec<u8> {
@@ -376,7 +403,7 @@ impl SwfEditor {
         let (code, payload) = match kind {
             Replacement::Image => image_payload(id()?, bytes, version)?,
             Replacement::Shape => {
-                validate_shape(bytes, tag.code, version)?;
+                validate_shape(bytes, tag.code, &self.source)?;
                 (tag.code, [id()?, &bytes[2..]].concat())
             }
             _ => {
