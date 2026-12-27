@@ -177,6 +177,16 @@ impl Frame<'_> {
         Ok(())
     }
 
+    pub fn has_next(&mut self, object: u32, index: u32) -> Result<()> {
+        let args = vec![self.register(object)?, self.register(index)?];
+        let test = self.def(O::HasNext(object, index), args, Type::Boolean)?;
+        self.state.registers[object as usize] =
+            self.def(O::EnumerationObject(object), vec![test], Type::Object)?;
+        self.state.registers[index as usize] =
+            self.def(O::EnumerationIndex(index), vec![test], Type::Int)?;
+        self.push(test)
+    }
+
     pub fn push_scope(&mut self) -> Result<()> {
         if self.state.scopes.len() >= self.scope_limit {
             return Err(DecompileError::Limit("scope depth"));

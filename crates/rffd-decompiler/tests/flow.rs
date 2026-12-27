@@ -143,6 +143,35 @@ fn avm1_uses_end_relative_offsets_and_propagates_constant_pool_values() -> Resul
 }
 
 #[test]
+fn enumeration_body_and_back_edge_use_advanced_registers() -> Result<()> {
+    let ir = lift(&[
+        0x24, 0, 0xd6, 0x32, 1, 2, 0x12, 8, 0, 0, 0xd1, 0xd2, 0x23, 0x29, 0x10, 0xf1, 255, 255,
+        0x47,
+    ])?;
+    let mut advanced = vec![];
+    let mut initial = vec![];
+    let mut back_edge = vec![];
+    for ins in ir.instructions() {
+        match ins {
+            I::Def { expr, dest, .. } => match expr.op {
+                Operation::EnumerationIndex(_) | Operation::EnumerationObject(_) => {
+                    advanced.push(*dest)
+                }
+                Operation::HasNext(..) => initial = expr.args.clone(),
+                Operation::NextValue => assert_eq!(expr.args, advanced),
+                _ => {}
+            },
+            I::Phi { incoming, .. } => back_edge.push(incoming[1].1),
+            _ => {}
+        }
+    }
+    assert_eq!(advanced.len(), 2);
+    assert_eq!(advanced, back_edge);
+    assert_ne!(advanced, initial);
+    Ok(())
+}
+
+#[test]
 fn property_search_keeps_name_mode_and_runtime_operands() -> Result<()> {
     use rffd_decompiler::Lookup;
     let ir = lift(&[0x5d, 4, 0x5e, 8, 0x5f, 8, 0x64, 0x47])?;

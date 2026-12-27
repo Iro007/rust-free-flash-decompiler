@@ -299,6 +299,9 @@ pub enum Operation {
     XmlEscape(bool),
     DefaultXmlNamespace,
     HasNext(u32, u32),
+    /// Post-test register projections of the same hasnext2 operation.
+    EnumerationObject(u32),
+    EnumerationIndex(u32),
     NextKey,
     NextValue,
     Discard,

@@ -626,10 +626,7 @@ impl<'a> Context<'a> {
                 let v = f.pop()?;
                 f.value(O::XmlEscape(code == C::EscXAttr), vec![v], Type::String)?;
             }
-            C::HasNext2 => {
-                let args = vec![f.register(a)?, f.register(op.b)?];
-                f.value(O::HasNext(a, op.b), args, Type::Boolean)?;
-            }
+            C::HasNext2 => f.has_next(a, op.b)?,
             C::HasNext | C::NextName | C::NextValue => {
                 let args = f.args(2)?;
                 let op = match code {
