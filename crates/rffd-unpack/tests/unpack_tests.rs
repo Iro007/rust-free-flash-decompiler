@@ -1,7 +1,7 @@
 use rffd_core::{CompressionKind, SwfIndex};
 use rffd_unpack::{
-    Container, NestedSwfUnpacker, UnpackLimits, UnpackerPlugin, extract_nested, scan_nested_swfs,
-    visit_nested,
+    Container, NestedSwfUnpacker, UnpackLimits, UnpackerPlugin, extract_bundle, extract_nested,
+    scan_nested_swfs, visit_nested,
 };
 use std::{fs, io::Write};
 use swf::{
@@ -30,6 +30,130 @@ fn movie(compression: SwfCompression, blobs: &[&[u8]]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     swf::write::write_swf(&header, &tags, &mut out)?;
     Ok(out)
+}
+
+fn archive(data: &[u8]) -> Result<Vec<u8>> {
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file(
+        "../outside.swf",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )?;
+    zip.write_all(data)?;
+    zip.start_file(
+        "second.bin",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+    )?;
+    zip.write_all(b"inside")?;
+    zip.write_all(data)?;
+    Ok(zip.finish()?.into_inner())
+}
+
+#[test]
+fn streams_zip_members_without_using_their_names() -> Result {
+    let dir = tempfile::tempdir()?;
+    let data = movie(SwfCompression::Lzma, &[])?;
+    let zip = archive(&data)?;
+    let path = dir.path().join("sample.zip");
+    let out = dir.path().join("out");
+    fs::write(&path, &zip)?;
+    let result = extract_bundle(&path, &out, UnpackLimits::default())?;
+    assert!(result.bundle && result.issues.is_empty() && result.stopped.is_none());
+    assert_eq!(result.movies.len(), 2);
+    assert_eq!(result.movies[0].container, Container::Zip);
+    assert_eq!(result.movies[0].zip_entry, Some(0));
+    assert_eq!(result.movies[1].zip_entry, Some(1));
+    assert_eq!(result.movies[1].offset, 6);
+    assert_eq!(result.movies[1].duplicate_of, Some(0));
+    assert_eq!(fs::read(out.join(&result.movies[0].file))?, data);
+    assert!(!dir.path().join("outside.swf").exists());
+    let outer = SwfIndex::from_bytes(&movie(SwfCompression::Zlib, &[&zip])?)?;
+    let report = visit_nested(&outer, UnpackLimits::default(), |_, _| Ok(()))?;
+    assert!(!report.bundle);
+    assert_eq!(report.movies.len(), 2);
+    assert_eq!(report.movies[0].character_id, 1);
+    Ok(())
+}
+
+#[test]
+fn zip_checks_sizes_crc_limits_and_rejects_protected_entries() -> Result {
+    let data = movie(SwfCompression::None, &[])?;
+    let zip = archive(&data)?;
+    let scan = |bytes: &[u8], limits| {
+        let outer = SwfIndex::from_bytes(&movie(SwfCompression::None, &[bytes])?)?;
+        Ok::<_, Box<dyn std::error::Error>>(visit_nested(&outer, limits, |_, _| Ok(()))?)
+    };
+    for field in [14, 22] {
+        let mut bad = zip.clone();
+        bad[field] ^= 1;
+        let result = scan(&bad, UnpackLimits::default())?;
+        assert_eq!(result.issues.len(), 1);
+        assert_eq!(result.movies.len(), 1);
+        assert_eq!(result.movies[0].zip_entry, Some(1));
+    }
+    for flag in [1, 8] {
+        let mut unsupported = zip.clone();
+        unsupported[6] |= flag;
+        let result = scan(&unsupported, UnpackLimits::default())?;
+        assert!(result.movies.is_empty());
+        assert_eq!(result.issues.len(), 1);
+    }
+    let capped = scan(
+        &zip,
+        UnpackLimits {
+            max_total_bytes: data.len(),
+            ..Default::default()
+        },
+    )?;
+    assert!(capped.movies.is_empty());
+    assert_eq!(capped.charged_bytes, data.len());
+    assert_eq!(capped.stopped, Some("total bytes"));
+    let capped = scan(
+        &zip,
+        UnpackLimits {
+            max_candidates: 1,
+            ..Default::default()
+        },
+    )?;
+    assert!(capped.movies.is_empty());
+    assert_eq!(capped.stopped, Some("candidate count"));
+    for n in 4..zip.len() {
+        scan(&zip[..n], UnpackLimits::default())?;
+    }
+    let truncated = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&zip[..4]; 10])?)?;
+    let report = visit_nested(
+        &truncated,
+        UnpackLimits {
+            max_candidates: 3,
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )?;
+    assert_eq!(report.issues.len(), 3);
+    assert_eq!(report.stopped, Some("candidate count"));
+    Ok(())
+}
+
+#[test]
+fn binary_bundles_preserve_adjacent_stream_boundaries_and_nested_provenance() -> Result {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sample.bin");
+    let out = dir.path().join("out");
+    let a = movie(SwfCompression::None, &[])?;
+    let b = movie(SwfCompression::Zlib, &[&a])?;
+    let c = movie(SwfCompression::Lzma, &[])?;
+    fs::write(&path, [b"bundle".as_slice(), &b, &c, &a, b"tail"].concat())?;
+    let report = extract_bundle(&path, &out, UnpackLimits::default())?;
+    assert!(report.bundle && report.issues.is_empty());
+    assert_eq!(report.movies.len(), 4);
+    assert_eq!(report.movies[1].parent, Some(0));
+    assert_eq!(report.movies[2].offset, 6 + b.len());
+    assert_eq!(report.movies[3].duplicate_of, Some(1));
+    for (item, expected) in report.movies.iter().zip([&b, &a, &c, &a]) {
+        assert_eq!(&fs::read(out.join(&item.file))?, expected);
+    }
+    assert!(extract_bundle(&path, &out, UnpackLimits::default()).is_err());
+    Ok(())
 }
 
 #[test]

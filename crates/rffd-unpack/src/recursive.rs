@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -38,6 +38,7 @@ pub enum Container {
     Raw,
     Zlib,
     Gzip,
+    Zip,
 }
 
 impl Container {
@@ -51,6 +52,7 @@ impl Container {
                 Self::Zlib
             }
             [0x1f, 0x8b, 8, ..] => Self::Gzip,
+            [b'P', b'K', 3, 4, ..] => Self::Zip,
             _ => Self::Raw,
         }
     }
@@ -119,6 +121,8 @@ pub struct Extraction {
     pub tag_index: usize,
     pub character_id: u16,
     pub container: Container,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zip_entry: Option<usize>,
     /// Relative to the start of the blob after wrapper decompression.
     pub offset: usize,
     pub compression: &'static str,
@@ -135,6 +139,8 @@ pub struct Issue {
     pub parent: Option<usize>,
     pub tag_index: usize,
     pub container: Container,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zip_entry: Option<usize>,
     pub offset: usize,
     pub reason: String,
 }
@@ -142,6 +148,8 @@ pub struct Issue {
 #[derive(Debug, Serialize)]
 pub struct Manifest {
     pub limits: UnpackLimits,
+    /// Top-level bundle records have no enclosing SWF tag or character.
+    pub bundle: bool,
     pub movies: Vec<Extraction>,
     pub issues: Vec<Issue>,
     pub attempts: usize,
@@ -157,6 +165,13 @@ struct Origin {
     tag_index: usize,
     character_id: u16,
     container: Container,
+    zip_entry: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Root<'a> {
+    Movie(&'a SwfIndex),
+    Bundle(&'a Path),
 }
 
 struct Walker<F> {
@@ -172,6 +187,7 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
             parent: origin.parent,
             tag_index: origin.tag_index,
             container: origin.container,
+            zip_entry: origin.zip_entry,
             offset,
             reason: reason.to_string(),
         });
@@ -205,16 +221,16 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
             if self.report.stopped.is_some() {
                 break;
             }
-            let mut origin = Origin {
+            let origin = Origin {
                 parent,
                 depth,
                 tag_index,
                 character_id,
-                container: Container::Raw,
+                container: Container::detect(data),
+                zip_entry: None,
             };
-            let container = Container::detect(data);
             if depth > self.report.limits.max_depth {
-                if container != Container::Raw || signature(data, 0).is_some() {
+                if origin.container != Container::Raw || signature(data, 0).is_some() {
                     if self.allowance().is_none() {
                         break;
                     }
@@ -222,41 +238,123 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                 }
                 continue;
             }
-            let mut raw_start = 0;
-            if container != Container::Raw {
-                let mut decoded = Vec::new();
-                let mut cursor = 0;
-                let mut probe = None;
-                origin.container = container;
-                while let Some(limit) = self.allowance() {
-                    let prior = decoded.len();
-                    let cap = (prior + limit).min(self.report.limits.max_movie_bytes);
-                    let input = &data[raw_start..];
-                    let result =
-                        container.decode(&input[..input.len().min(limit)], cap, &mut decoded);
-                    self.report.charged_bytes += (decoded.len() - prior).min(cap - prior);
-                    match result {
-                        Ok(used) => raw_start += used,
-                        Err(e) => {
-                            decoded.truncate(prior);
-                            self.issue(origin, raw_start, e);
-                            break;
-                        }
+            self.blob(origin, data)?;
+        }
+        Ok(())
+    }
+
+    fn bundle(&mut self, path: &Path) -> Result<(), UnpackError> {
+        let file = fs::File::open(path)?;
+        let cap = DEFAULT_MAX_DECOMPRESSED_BYTES as u64;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular bundle up to 512 MiB",
+            )
+            .into());
+        }
+        let mut reader = BufReader::new(file.take(cap + 1));
+        let origin = Origin {
+            parent: None,
+            depth: 1,
+            tag_index: 0,
+            character_id: 0,
+            container: Container::detect(reader.fill_buf()?),
+            zip_entry: None,
+        };
+        if self.report.limits.max_depth == 0 {
+            self.issue(origin, 0, "nesting depth limit");
+            return Ok(());
+        }
+        if origin.container == Container::Zip {
+            return self.zip(origin, reader);
+        }
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        if data.len() as u64 > cap {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "bundle grew past 512 MiB").into(),
+            );
+        }
+        self.blob(origin, &data)
+    }
+
+    // Walk local headers without allocating an untrusted central directory.
+    // Archive names never become filesystem paths, even for stored entries.
+    fn zip(&mut self, mut origin: Origin, mut reader: impl Read) -> Result<(), UnpackError> {
+        for i in 0.. {
+            if self.report.stopped.is_some() {
+                break;
+            }
+            origin.zip_entry = Some(i);
+            let entry = match zip::read::read_zipfile_from_stream(&mut reader) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) => {
+                    if self.allowance().is_some() {
+                        self.issue(origin, 0, e);
                     }
-                    if container != Container::Gzip
-                        || Container::detect(&data[raw_start..]) != Container::Gzip
-                    {
+                    break;
+                }
+            };
+            let Some(limit) = self.allowance() else { break };
+            let declared = entry.size();
+            if declared > limit as u64 {
+                self.issue(origin, 0, "ZIP entry exceeds remaining byte budget");
+                continue;
+            }
+            let mut bytes = Vec::new();
+            let result = entry.take(declared + 1).read_to_end(&mut bytes);
+            self.report.charged_bytes += bytes.len().min(limit);
+            if let Err(e) = result {
+                self.issue(origin, 0, e);
+            } else if bytes.len() as u64 != declared {
+                self.issue(origin, 0, "incorrect ZIP entry length");
+            } else {
+                self.scan(origin, &bytes, 0, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn blob(&mut self, mut origin: Origin, data: &[u8]) -> Result<(), UnpackError> {
+        let container = origin.container;
+        if container == Container::Zip {
+            return self.zip(origin, data);
+        }
+        let mut raw_start = 0;
+        if container != Container::Raw {
+            let mut decoded = Vec::new();
+            let mut cursor = 0;
+            let mut probe = None;
+            while let Some(limit) = self.allowance() {
+                let prior = decoded.len();
+                let cap = (prior + limit).min(self.report.limits.max_movie_bytes);
+                let input = &data[raw_start..];
+                let result = container.decode(&input[..input.len().min(limit)], cap, &mut decoded);
+                self.report.charged_bytes += (decoded.len() - prior).min(cap - prior);
+                match result {
+                    Ok(used) => raw_start += used,
+                    Err(e) => {
+                        decoded.truncate(prior);
+                        self.issue(origin, raw_start, e);
                         break;
                     }
-                    // Visit complete movies before another member spends their budget.
-                    let decoder = probe.get_or_insert_with(|| Decompress::new(true));
-                    cursor = self.scan(origin, &decoded, cursor, Some(decoder))?;
                 }
-                self.scan(origin, &decoded, cursor, None)?;
-                origin.container = Container::Raw;
+                if container != Container::Gzip
+                    || Container::detect(&data[raw_start..]) != Container::Gzip
+                {
+                    break;
+                }
+                // Visit complete movies before another member spends their budget.
+                let decoder = probe.get_or_insert_with(|| Decompress::new(true));
+                cursor = self.scan(origin, &decoded, cursor, Some(decoder))?;
             }
-            self.scan(origin, data, raw_start, None)?;
+            self.scan(origin, &decoded, cursor, None)?;
+            origin.container = Container::Raw;
         }
+        self.scan(origin, data, raw_start, None)?;
         Ok(())
     }
 
@@ -345,6 +443,7 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                 tag_index: origin.tag_index,
                 character_id: origin.character_id,
                 container: origin.container,
+                zip_entry: origin.zip_entry,
                 offset,
                 compression: child.header().compression.as_magic(),
                 version: child.header().version,
@@ -376,10 +475,17 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
 /// Call the visitor once per distinct validated movie, in depth-first order.
 pub fn visit_nested(
     index: &SwfIndex,
+    limits: UnpackLimits,
+    visit: impl FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>,
+) -> Result<Manifest, UnpackError> {
+    visit_root(Root::Movie(index), limits, visit)
+}
+
+fn visit_root(
+    root: Root<'_>,
     mut limits: UnpackLimits,
     visit: impl FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>,
 ) -> Result<Manifest, UnpackError> {
-    index.validate_complete()?;
     limits.max_depth = limits.max_depth.min(24);
     limits.max_movie_bytes = limits.max_movie_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES);
     limits.max_candidates = limits.max_candidates.min(65_536);
@@ -387,6 +493,7 @@ pub fn visit_nested(
     let mut walker = Walker {
         report: Manifest {
             limits,
+            bundle: matches!(root, Root::Bundle(_)),
             movies: Vec::new(),
             issues: Vec::new(),
             attempts: 0,
@@ -398,7 +505,13 @@ pub fn visit_nested(
         tags_left: 1_000_000,
         visit,
     };
-    walker.walk(index, None, 1)?;
+    match root {
+        Root::Movie(index) => {
+            index.validate_complete()?;
+            walker.walk(index, None, 1)?;
+        }
+        Root::Bundle(path) => walker.bundle(path)?,
+    }
     Ok(walker.report)
 }
 
@@ -417,6 +530,19 @@ pub fn extract_nested(
     output: &Path,
     limits: UnpackLimits,
 ) -> Result<Manifest, UnpackError> {
+    extract(Root::Movie(index), output, limits)
+}
+
+/// Scan a non-SWF binary or an unencrypted ZIP with local entry lengths.
+pub fn extract_bundle(
+    path: &Path,
+    output: &Path,
+    limits: UnpackLimits,
+) -> Result<Manifest, UnpackError> {
+    extract(Root::Bundle(path), output, limits)
+}
+
+fn extract(root: Root<'_>, output: &Path, limits: UnpackLimits) -> Result<Manifest, UnpackError> {
     fs::create_dir_all(output)?;
     if fs::read_dir(output)?.next().is_some() {
         return Err(io::Error::new(
@@ -425,7 +551,7 @@ pub fn extract_nested(
         )
         .into());
     }
-    let report = visit_nested(index, limits, |entry, bytes| {
+    let report = visit_root(root, limits, |entry, bytes| {
         publish(&output.join(&entry.file), bytes)?;
         Ok(())
     })?;

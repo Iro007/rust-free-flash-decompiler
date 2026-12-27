@@ -27,6 +27,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let f6 = out_dir.join("06_classes_zws.swf");
     let f7 = out_dir.join("07_binary_112m.swf");
     let f8 = out_dir.join("08_layers.swf");
+    let f9 = out_dir.join("09_bundle.bin");
+    let f10 = out_dir.join("10_bundle.zip");
+    let f11 = out_dir.join("11_mixed.bin");
 
     write_small_avm1(&f1)?;
     write_classes(&f2, 24, 4, SwfCompression::Zlib)?;
@@ -37,6 +40,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     write_classes(&f6, 160, 10, SwfCompression::Lzma)?;
     write_binary_stress(&f7)?;
     write_layers(&f8, &fs::read(&f4)?, &fs::read(&f5)?, &fs::read(&f6)?)?;
+    let mut bundle = b"RFFD".to_vec();
+    let mut zip = zip::ZipWriter::new(File::create(&f10)?);
+    let mut members = Vec::new();
+    for path in [&f1, &f2, &f6] {
+        let name = path
+            .file_name()
+            .ok_or("missing filename")?
+            .to_string_lossy();
+        let data = fs::read(path)?;
+        members.push(name.to_string());
+        zip.start_file(
+            name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )?;
+        zip.write_all(&data)?;
+        bundle.extend(&data);
+        if path == &f2 {
+            fs::write(&f9, &bundle)?;
+        }
+    }
+    zip.finish()?;
+    fs::write(&f11, &bundle)?;
 
     // Independent output expectations. `binary` pairs the tag index and
     // character ID; `abc` gives the tag index and methods per class.
@@ -44,36 +70,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (p, expected) in [
         (
             &f1,
-            json!({"tags":8, "assets":3, "scripts":1, "units":1, "timeline":true}),
+            json!({"tags":8, "assets":{"svg":3}, "scripts":1, "units":1, "timeline":true, "methods":2}),
         ),
         (
             &f2,
-            json!({"tags":6, "assets":1, "scripts":1, "units":24, "abc":[3,4]}),
+            json!({"tags":6, "assets":{"svg":1}, "scripts":1, "units":24, "abc":[3,4]}),
         ),
         (
             &f3,
-            json!({"tags":257, "assets":252, "scripts":1, "units":10, "abc":[254,4], "binary":[242,241]}),
+            json!({"tags":257, "assets":{"svg":200,"png":32,"wav":8,"bin":12}, "scripts":1, "units":10, "abc":[254,4], "binary":[242,241]}),
         ),
         (
             &f4,
-            json!({"tags":6, "assets":2, "scripts":1, "units":2, "abc":[3,2], "binary":[2,2], "movies":1, "occurrences":1}),
+            json!({"tags":6, "assets":{"svg":1,"bin":1}, "scripts":1, "units":2, "abc":[3,2], "binary":[2,2], "movies":1, "occurrences":1}),
         ),
         (
             &f5,
-            json!({"tags":257, "assets":0, "scripts":128, "units":128, "timeline":true}),
+            json!({"tags":257, "assets":{}, "scripts":128, "units":128, "timeline":true, "methods":128}),
         ),
         (
             &f6,
-            json!({"tags":6, "assets":1, "scripts":1, "units":160, "abc":[3,10]}),
+            json!({"tags":6, "assets":{"svg":1}, "scripts":1, "units":160, "abc":[3,10]}),
         ),
         (
             &f7,
-            json!({"tags":17, "assets":14, "scripts":0, "units":0, "binary":[1,1]}),
+            json!({"tags":17, "assets":{"bin":14}, "scripts":0, "units":0, "binary":[1,1]}),
         ),
         (
             &f8,
-            json!({"tags":6, "assets":3, "scripts":0, "units":0, "binary":[1,1], "movies":4, "occurrences":6}),
+            json!({"tags":6, "assets":{"bin":3}, "scripts":0, "units":0, "binary":[1,1], "movies":4, "occurrences":6}),
         ),
+        (&f9, json!({"bundle":members[..2]})),
+        (&f10, json!({"bundle":members})),
+        (&f11, json!({"bundle":members})),
     ] {
         let meta = fs::metadata(p)?;
         println!("Generated {:<42} {:>10} bytes", p.display(), meta.len());

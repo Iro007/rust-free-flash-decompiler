@@ -2,7 +2,8 @@
 mod recursive;
 
 pub use recursive::{
-    Container, Extraction, Issue, Manifest, UnpackLimits, extract_nested, visit_nested,
+    Container, Extraction, Issue, Manifest, UnpackLimits, extract_bundle, extract_nested,
+    visit_nested,
 };
 use rffd_core::{CompressionKind, SwfIndex};
 use serde::{Deserialize, Serialize};

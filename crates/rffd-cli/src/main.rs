@@ -4,7 +4,7 @@ use rffd_core::{
 };
 use rffd_decompiler::{Limits, SourceOptions};
 use rffd_deobf::DeobfPipeline;
-use rffd_unpack::{UnpackLimits, extract_nested, scan_nested_swfs};
+use rffd_unpack::{UnpackLimits, extract_bundle, extract_nested, scan_nested_swfs};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -114,6 +114,9 @@ enum Commands {
     /// Validate and extract nested movies without executing ActionScript.
     Unpack {
         file: PathBuf,
+        /// Scan a binary bundle or unencrypted ZIP instead of SWF tags.
+        #[arg(long)]
+        bundle: bool,
         /// New or empty directory for SWFs and manifest.json.
         #[arg(short, long)]
         output: PathBuf,
@@ -316,6 +319,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Unpack {
             file,
+            bundle,
             output,
             max_depth,
             max_movies,
@@ -328,7 +332,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 max_total_bytes: max_mib.saturating_mul(1 << 20),
                 ..UnpackLimits::default()
             };
-            let report = extract_nested(&SwfIndex::open(file)?, &output, limits)?;
+            let report = if bundle {
+                extract_bundle(&file, &output, limits)?
+            } else {
+                extract_nested(&SwfIndex::open(file)?, &output, limits)?
+            };
             let mut out = io::stdout().lock();
             if json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
