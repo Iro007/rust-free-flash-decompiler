@@ -53,6 +53,9 @@ fn linear_cfg_rejects_faulted_method() {
     let builder = LinearCfgBuilder;
     assert!(matches!(
         builder.build_cfg(&disasm),
-        Err(DecompileError::FaultedBytecode { method_index: 3, .. })
+        Err(DecompileError::FaultedBytecode {
+            method_index: 3,
+            ..
+        })
     ));
 }

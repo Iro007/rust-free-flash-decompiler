@@ -1,0 +1,207 @@
+mod common;
+
+use common::{abc, lift};
+use rffd_core::{
+    abc::{Abc, Exception},
+    avm1::action_blocks,
+};
+use rffd_decompiler::{
+    BlockId as Id, Budget, DecompileError, EdgeKind as E, IrInstruction as I, Limits, Location,
+    Operation, Result, Type, lift_avm1, lift_avm2,
+};
+use std::time::Duration;
+
+#[test]
+fn diamond_has_exact_dominators_frontiers_and_one_stack_phi() -> Result<()> {
+    let ir = lift(&[
+        0xd1, 0x12, 6, 0, 0, // n ? ...
+        0x24, 1, 0x10, 2, 0, 0, 0x24, 2, 0x48,
+    ])?;
+    let cfg = &ir.cfg;
+    assert!(ir.is_ssa);
+    assert_eq!(
+        cfg.blocks[0].successors,
+        [(Id(1), E::TrueBranch), (Id(2), E::FalseBranch)]
+    );
+    assert_eq!(cfg.blocks[3].start_offset, 13);
+    let dom = cfg.dominance(&mut Budget::default())?;
+    assert_eq!(dom.immediate, [None, Some(Id(0)), Some(Id(0)), Some(Id(0))]);
+    assert_eq!(dom.frontier, [vec![], vec![Id(3)], vec![Id(3)], vec![]]);
+    assert!(!dom.dominates(Id(2), Id(3)));
+    assert!(dom.dominates(Id(0), Id(3)));
+    let post = cfg.post_dominance(&mut Budget::default())?;
+    assert_eq!(
+        post.immediate,
+        [Some(Id(3)), Some(Id(3)), Some(Id(3)), None]
+    );
+    let phis = ir
+        .instructions()
+        .filter(|i| matches!(i, I::Phi { .. }))
+        .collect::<Vec<_>>();
+    assert!(matches!(phis.as_slice(),
+        [I::Phi {location: Location::Stack(0), ty: Type::Int, incoming, ..}] if incoming.len() == 2));
+    ir.validate()
+}
+
+#[test]
+fn loop_back_edge_supplies_typed_register_versions() -> Result<()> {
+    let ir = lift(&[
+        0x24, 0, 0xd6, 0xd2, 0xd1, 0x18, 6, 0, 0, // if (i >= n) exit
+        0xc2, 2, 0x10, 0xf4, 0xff, 0xff, 0xd2, 0x48,
+    ])?;
+    assert_eq!(ir.cfg.blocks[2].successors, [(Id(1), E::UnconditionalJump)]);
+    let dom = ir.cfg.dominance(&mut Budget::default())?;
+    assert!(dom.dominates(Id(1), Id(2)));
+    assert_eq!(dom.frontier[2], [Id(1)]);
+    assert_eq!(dom.frontier[1], [Id(1)]);
+    assert!(matches!(ir.cfg.blocks[1].instructions.first(),
+        Some(I::Phi {location: Location::Register(2), ty: Type::Int, incoming, ..})
+            if incoming[0].0 == Id(0) && incoming[1].0 == Id(2)));
+    let ir = lift(&[0xc3, 1, 0xd1, 0x11, 0xf9, 255, 255, 0xd1, 0x48])?;
+    assert_eq!(ir.cfg.blocks.len(), 3);
+    assert!(matches!(
+        ir.cfg.blocks[1].instructions.first(),
+        Some(I::Phi {
+            location: Location::Register(1),
+            ty: Type::Int,
+            ..
+        })
+    ));
+    ir.validate()
+}
+
+#[test]
+fn switch_targets_are_relative_to_the_opcode_not_the_table_end() -> Result<()> {
+    let ir = lift(&[
+        0xd1, 0x1b, 17, 0, 0, 1, 11, 0, 0, 14, 0, 0, 0x24, 10, 0x48, 0x24, 20, 0x48, 0x24, 30, 0x48,
+    ])?;
+    assert_eq!(
+        ir.cfg.blocks[0].successors,
+        [
+            (Id(3), E::SwitchDefault),
+            (Id(1), E::SwitchCase(0)),
+            (Id(2), E::SwitchCase(1)),
+        ]
+    );
+    assert!(matches!(
+        ir.cfg.blocks[0].instructions.last(),
+        Some(I::Switch(_))
+    ));
+    ir.validate()
+}
+
+#[test]
+fn handlers_start_with_an_exception_value_and_regions_are_half_open() -> Result<()> {
+    let raw = abc(
+        &[0xd1, 0x03, 0x29, 0x24, 0, 0x48],
+        &[Exception {
+            from: 0,
+            to: 2,
+            target: 2,
+            ty: 6,
+            name: 7,
+        }],
+    );
+    let ir = lift_avm2(&Abc::parse(&raw)?, 0, &mut Budget::default())?;
+    assert_eq!(ir.cfg.blocks[0].successors, [(Id(1), E::ExceptionHandler)]);
+    assert_eq!(ir.cfg.blocks[1].successors, []);
+    assert!(matches!(ir.cfg.blocks[1].instructions.first(),
+        Some(I::Def {ty: Type::Named(name), expr, ..})
+        if name == "Error" && expr.op == Operation::Caught("failure".into())));
+    ir.validate()
+}
+
+#[test]
+fn avm1_uses_end_relative_offsets_and_propagates_constant_pool_values() -> Result<()> {
+    let bytes = [
+        0x88, 6, 0, 2, 0, b'a', 0, b'b', 0, 0x96, 2, 0, 5, 1, 0x9d, 2, 0, 10, 0, 0x96, 2, 0, 8, 0,
+        0x99, 2, 0, 5, 0, 0x96, 2, 0, 8, 1, 0x26, 0,
+    ];
+    let ir = lift_avm1(
+        &action_blocks(&bytes, 8, "root"),
+        0,
+        8,
+        &mut Budget::default(),
+    )?;
+    assert_eq!(
+        ir.cfg.blocks[0].successors,
+        [(Id(2), E::TrueBranch), (Id(1), E::FalseBranch)]
+    );
+    assert!(matches!(
+        ir.cfg.blocks[3].instructions.first(),
+        Some(I::Phi {
+            ty: Type::String,
+            location: Location::Stack(0),
+            ..
+        })
+    ));
+    assert!(
+        matches!(ir.cfg.blocks[3].instructions.last(), Some(I::Effect {expr, ..})
+        if expr.op == Operation::Intrinsic("trace".into()))
+    );
+    ir.validate()
+}
+
+#[test]
+fn invalid_targets_depth_and_stack_merges_fail_locally() -> Result<()> {
+    for bytes in [
+        &[0x10, 1, 0, 0, 0x24, 0, 0x48][..], // jump to operand
+        &[0x10, 0xf0, 255, 255],
+        &[0xd1, 0x12, 2, 0, 0, 0x24, 1, 0x47],
+        &[0x62, 4, 0x48],
+        &[0x29],
+        &[0x65, 0],
+        &[0x24, 1, 0x24, 2, 0x41, 12],
+    ] {
+        assert!(lift(bytes).is_err(), "{bytes:?}");
+    }
+    let raw = abc(&[0xd1, 0x48], &[]);
+    let parsed = Abc::parse(&raw)?;
+    for limits in [
+        Limits {
+            timeout: Duration::ZERO,
+            ..Limits::default()
+        },
+        Limits {
+            work: 0,
+            ..Limits::default()
+        },
+        Limits {
+            instructions: 1,
+            ..Limits::default()
+        },
+        Limits {
+            values: 1,
+            ..Limits::default()
+        },
+        Limits {
+            text_bytes: 1,
+            ..Limits::default()
+        },
+    ] {
+        assert!(matches!(
+            lift_avm2(&parsed, 0, &mut Budget::new(limits)),
+            Err(DecompileError::Limit(_))
+        ));
+    }
+    lift_avm2(&parsed, 0, &mut Budget::default())?.validate()
+}
+
+#[test]
+fn arbitrary_operands_do_not_panic() -> Result<()> {
+    for opcode in 0..=255 {
+        for args in [[0, 0, 0, 0], [1, 0, 0, 1], [255, 255, 255, 63]] {
+            let mut bytes = vec![0xd1, 0xd1, 0xd1, 0xd1, opcode];
+            bytes.extend_from_slice(&args);
+            bytes.push(0x47);
+            if let Ok(ir) = lift(&bytes) {
+                ir.validate()?;
+            }
+            let blocks = action_blocks(&bytes[4..], 8, "x");
+            if let Ok(ir) = lift_avm1(&blocks, 0, 8, &mut Budget::default()) {
+                ir.validate()?;
+            }
+        }
+    }
+    Ok(())
+}

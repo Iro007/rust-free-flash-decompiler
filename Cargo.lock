@@ -731,6 +731,8 @@ version = "0.1.0"
 dependencies = [
  "rffd-core",
  "serde",
+ "serde_json",
+ "swf",
  "thiserror",
 ]
 

@@ -1,84 +1,117 @@
-use rffd_core::MethodDisasm;
+//! Lazy bytecode lifting, control-flow analysis and ActionScript recovery.
+mod cfg;
+mod ir;
+mod legacy;
+mod lift;
+mod names;
+mod ssa;
+
+pub use cfg::{CfgBuilder, Dominance, LinearCfgBuilder};
+pub use ir::*;
+pub use legacy::lift_avm1;
+pub use lift::{lift_avm2, lift_body};
+pub use names::{identifier, type_name};
+pub use ssa::{infer_types, simplify_phis};
+
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
-/// Errors returned during IR/CFG/SSA construction or decompilation.
 #[derive(Debug, Error)]
 pub enum DecompileError {
     #[error("method #{method_index} contains faulted bytecode: {reason}")]
     FaultedBytecode { method_index: usize, reason: String },
-
     #[error("CFG construction failed: {0}")]
     CfgError(String),
-
-    #[error("not yet implemented (scheduled for Phase 2): {0}")]
-    Unimplemented(&'static str),
+    #[error("invalid bytecode: {0}")]
+    Invalid(String),
+    #[error("method resource limit: {0}")]
+    Limit(&'static str),
+    #[error("unsupported construct: {0}")]
+    Unsupported(String),
+    #[error("method processing failed: {0}")]
+    Transform(String),
 }
 
-/// Unique identifier for a basic block inside a [`ControlFlowGraph`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct BlockId(pub usize);
-
-/// Directed control-flow edge classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EdgeKind {
-    Fallthrough,
-    UnconditionalJump,
-    TrueBranch,
-    FalseBranch,
-    SwitchCase(i32),
-    ExceptionHandler,
+impl From<String> for DecompileError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
 }
 
-/// SSA-typed intermediate representation value reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SsaValue(pub u32);
+pub type Result<T> = std::result::Result<T, DecompileError>;
 
-/// High-level IR instruction inside a basic block (Phase 2 foundation).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IrInstruction {
-    /// Raw P-code instruction lifted directly before full SSA lowering.
-    RawOp {
-        offset: usize,
-        opcode: u8,
-        mnemonic: String,
-        operands: String,
-    },
-    /// Phi node merging SSA values at control-flow join points.
-    Phi {
-        dest: SsaValue,
-        incoming: Vec<(BlockId, SsaValue)>,
-    },
-    /// Return statement.
-    Return { value: Option<SsaValue> },
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub instructions: usize,
+    pub blocks: usize,
+    pub values: usize,
+    pub work: usize,
+    pub text_bytes: usize,
+    pub timeout: Duration,
 }
 
-/// A single basic block in a method's control-flow graph.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BasicBlock {
-    pub id: BlockId,
-    pub start_offset: usize,
-    pub instructions: Vec<IrInstruction>,
-    pub successors: Vec<(BlockId, EdgeKind)>,
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            instructions: 100_000,
+            blocks: 16_384,
+            values: 262_144,
+            work: 4_000_000,
+            text_bytes: 8 << 20,
+            timeout: Duration::from_secs(2),
+        }
+    }
 }
 
-/// Control-flow graph for a single method.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ControlFlowGraph {
-    pub entry: BlockId,
-    pub blocks: Vec<BasicBlock>,
+/// One budget per method, shared by all stages and optimization passes.
+pub struct Budget {
+    limits: Limits,
+    started: Instant,
+    remaining: usize,
+    text: usize,
 }
 
-/// Intermediate representation of a single AVM2 or AVM1 method.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MethodIr {
-    pub method_index: usize,
-    pub name: String,
-    pub cfg: ControlFlowGraph,
-    pub is_ssa: bool,
+impl Budget {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            started: Instant::now(),
+            remaining: limits.work,
+            text: limits.text_bytes,
+        }
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    pub fn spend(&mut self, units: usize) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(units)
+            .ok_or(DecompileError::Limit("work"))?;
+        if self.started.elapsed() >= self.limits.timeout {
+            return Err(DecompileError::Limit("timeout"));
+        }
+        Ok(())
+    }
+
+    pub fn text(&mut self, bytes: usize) -> Result<()> {
+        self.text = self
+            .text
+            .checked_sub(bytes)
+            .ok_or(DecompileError::Limit("text"))?;
+        Ok(())
+    }
 }
 
-/// Result of decompiling a method to structured ActionScript source.
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new(Limits::default())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecompileResult {
     pub method_index: usize,
@@ -87,103 +120,10 @@ pub struct DecompileResult {
     pub warnings: Vec<String>,
 }
 
-/// Trait for constructing a [`ControlFlowGraph`] from disassembled P-code.
-pub trait CfgBuilder: Send + Sync {
-    fn build_cfg(&self, disasm: &MethodDisasm) -> Result<ControlFlowGraph, DecompileError>;
-}
-
-/// Trait for lowering a [`MethodIr`] into structured ActionScript source code.
 pub trait Decompiler: Send + Sync {
-    fn decompile(&self, ir: &MethodIr) -> Result<DecompileResult, DecompileError>;
+    fn decompile(&self, ir: &MethodIr) -> Result<DecompileResult>;
 }
 
-/// Baseline linear CFG builder that lifts a [`MethodDisasm`] into a single-block CFG
-/// or splits at basic control-flow terminators (Phase 2 scaffold).
-#[derive(Debug, Default)]
-pub struct LinearCfgBuilder;
-
-impl CfgBuilder for LinearCfgBuilder {
-    fn build_cfg(&self, disasm: &MethodDisasm) -> Result<ControlFlowGraph, DecompileError> {
-        if let Some(reason) = &disasm.error {
-            return Err(DecompileError::FaultedBytecode {
-                method_index: disasm.method_index,
-                reason: reason.clone(),
-            });
-        }
-
-        let mut blocks = Vec::new();
-        let mut current_ins = Vec::new();
-        let mut block_start = disasm.instructions.first().map_or(0, |i| i.offset);
-
-        for ins in &disasm.instructions {
-            let is_term = matches!(
-                ins.mnemonic.as_str(),
-                "jump"
-                    | "returnvoid"
-                    | "returnvalue"
-                    | "throw"
-                    | "lookupswitch"
-                    | "Jump"
-                    | "Return"
-                    | "End"
-            ) || ins.mnemonic.starts_with("if");
-
-            current_ins.push(IrInstruction::RawOp {
-                offset: ins.offset,
-                opcode: ins.opcode,
-                mnemonic: ins.mnemonic.clone(),
-                operands: ins.operands.clone(),
-            });
-
-            if is_term {
-                let id = BlockId(blocks.len());
-                blocks.push(BasicBlock {
-                    id,
-                    start_offset: block_start,
-                    instructions: std::mem::take(&mut current_ins),
-                    successors: Vec::new(),
-                });
-                block_start = ins.offset.saturating_add(1);
-            }
-        }
-
-        if !current_ins.is_empty() || blocks.is_empty() {
-            let id = BlockId(blocks.len());
-            blocks.push(BasicBlock {
-                id,
-                start_offset: block_start,
-                instructions: current_ins,
-                successors: Vec::new(),
-            });
-        }
-
-        // Link sequential fallthrough edges for non-unconditional blocks.
-        let count = blocks.len();
-        for (i, block) in blocks
-            .iter_mut()
-            .enumerate()
-            .take(count.saturating_sub(1))
-        {
-            let ends_unconditional = block.instructions.last().is_some_and(|ins| {
-                matches!(
-                    ins,
-                    IrInstruction::RawOp { mnemonic, .. }
-                        if matches!(
-                            mnemonic.as_str(),
-                            "jump" | "returnvoid" | "returnvalue" | "throw" | "Return" | "End"
-                        )
-                )
-            });
-            if !ends_unconditional {
-                block
-                    .successors
-                    .push((BlockId(i + 1), EdgeKind::Fallthrough));
-            }
-        }
-
-        Ok(ControlFlowGraph {
-            entry: BlockId(0),
-            blocks,
-        })
-    }
+pub trait MethodTransform: Send + Sync {
+    fn transform(&self, ir: &mut MethodIr, budget: &mut Budget) -> Result<()>;
 }
