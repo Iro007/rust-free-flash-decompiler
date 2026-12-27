@@ -4,7 +4,7 @@ use crate::abc::{Constant, Pool, Reader};
 use std::fmt::Write;
 
 #[derive(Clone, Copy)]
-enum Form {
+pub(crate) enum Form {
     None,
     Byte,
     Short,
@@ -48,7 +48,7 @@ macro_rules! codes {
             pub fn mnemonic(self) -> &'static str {
                 match self { $(Self::$variant => $text,)* }
             }
-            fn form(self) -> Form {
+            pub(crate) fn form(self) -> Form {
                 match self { $(Self::$variant => Form::$form,)* }
             }
         }

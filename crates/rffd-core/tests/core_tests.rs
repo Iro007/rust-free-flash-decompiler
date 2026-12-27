@@ -1,8 +1,8 @@
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use rffd_core::{
-    AssetFilter, AvmKind, CompressionKind, SwfIndex, disassemble_abc, disassemble_avm1,
-    extract_assets, shape_to_svg,
+    AssetFilter, AvmKind, BitmapLibrary, CompressionKind, SwfEditor, SwfIndex, disassemble_abc,
+    disassemble_avm1, extract_assets, shape_to_svg,
 };
 use std::io::Write;
 use swf::{
@@ -107,6 +107,208 @@ fn build_test_swf(compression: SwfCompression) -> Vec<u8> {
     let mut out = Vec::new();
     let _ = swf::write::write_swf(&header, &tags, &mut out);
     out
+}
+
+#[test]
+fn edit_preserves_original_records_and_refuses_to_overwrite()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    for (i, codec) in [
+        SwfCompression::None,
+        SwfCompression::Zlib,
+        SwfCompression::Lzma,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut original = build_test_swf(codec);
+        original[3] = 13;
+        let source = dir.path().join(format!("original-{i}.swf"));
+        std::fs::write(&source, &original)?;
+        let mut editor = SwfEditor::new(SwfIndex::open(&source)?);
+        let untouched = editor.clone();
+        assert!(editor.replace(usize::MAX, &[]).is_err());
+        assert!(editor.replace(0, &[]).is_err());
+        assert!(editor.replace(5, &[0x96, 0xff, 0xff, 0]).is_err());
+        assert!(editor.replace(5, &[0x99, 2, 0, 0xff, 0xff, 0]).is_err());
+        assert!(editor.replace(5, &[0x06]).is_err());
+        assert!(editor.replace(5, &[0x8d, 1, 0, 3, 0]).is_err());
+        assert!(editor.replace(5, &[0, 0x06, 0]).is_err());
+        editor.replace(5, &[0x06, 0])?;
+        editor.replace(4, &[0xaa; 2048])?;
+        editor.replace(4, &[0x42; 512])?;
+        assert_eq!(editor.changes().collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(untouched.changes().len(), 0);
+        assert_eq!(editor.original_item(4)?.as_ref(), b"test_binary_payload");
+        assert!(editor.save_as(&source, CompressionKind::None).is_err());
+        assert_eq!(std::fs::read(&source)?, original);
+        for output in [
+            CompressionKind::None,
+            CompressionKind::Zlib,
+            CompressionKind::Lzma,
+        ] {
+            let path = dir.path().join(format!("{i}-{}.swf", output.as_magic()));
+            editor.save_as(&path, output)?;
+            let bytes = std::fs::read(&path)?;
+            let (saved, used) = SwfIndex::from_prefix(&bytes, 1 << 20)?;
+            assert_eq!(used, bytes.len());
+            assert_eq!(saved.header().compression, output);
+            assert_eq!(saved.header().version, 13);
+            assert_eq!(saved.raw_tag_payload(5), Some([6, 0].as_slice()));
+            let Some(binary) = saved.raw_tag_payload(4) else {
+                return Err("missing blob".into());
+            };
+            assert_eq!(&binary[..6], &[4, 0, 0, 0, 0, 0]);
+            assert_eq!(&binary[6..], &[0x42; 512]);
+            for tag in editor.movie().tags() {
+                if !editor.changed(tag.index) {
+                    assert_eq!(
+                        saved.raw_tag_record(tag.index),
+                        editor.movie().raw_tag_record(tag.index)
+                    );
+                }
+            }
+        }
+        assert!(editor.revert(4));
+        editor.replace(5, &[0x07, 0])?;
+        assert_eq!(editor.changes().len(), 0);
+        let restored = dir.path().join(format!("restored-{i}.swf"));
+        editor.save_as(&restored, CompressionKind::None)?;
+        assert_eq!(SwfIndex::open(restored)?.body(), editor.movie().body());
+    }
+    Ok(())
+}
+
+#[test]
+fn edits_validate_images_and_shapes_and_retain_target_ids() -> Result<(), Box<dyn std::error::Error>>
+{
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let mut editor = SwfEditor::new(SwfIndex::from_bytes(&build_test_swf(SwfCompression::None))?);
+    assert!(editor.replace(1, &[1, 2, 3]).is_err());
+    assert!(editor.replace(2, b"not a bitmap").is_err());
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(
+        &[255, 0, 0, 128, 12, 34, 56, 255],
+        2,
+        1,
+        ExtendedColorType::Rgba8,
+    )?;
+    editor.replace(2, &png)?;
+    let mut donor = editor.original_item(1)?.into_owned();
+    donor[0] = 42;
+    let rgb = donor
+        .windows(4)
+        .position(|w| w == [255, 0, 0, 255])
+        .ok_or("missing RGBA")?;
+    donor[rgb..rgb + 3].copy_from_slice(&[0, 255, 0]);
+    editor.replace(1, &donor)?;
+    donor.push(0x11);
+    assert!(editor.replace(1, &donor).is_err());
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("out.swf");
+    assert!(editor.save_as(&path, CompressionKind::Lzma).is_err());
+    assert!(!path.exists());
+    editor.save_with_version(&path, CompressionKind::Lzma, 13)?;
+    let movie = SwfIndex::open(&path)?;
+    let image = BitmapLibrary::new(&movie).get(2)?.rgba()?;
+    assert_eq!(image.as_raw(), &[255, 0, 0, 128, 12, 34, 56, 255]);
+    let Tag::DefineShape(shape) = movie.decode_tag(1)? else {
+        return Err("missing shape".into());
+    };
+    assert_eq!(shape.id, 1);
+    assert_eq!(
+        shape.styles.fill_styles,
+        [FillStyle::Color(Color::from_rgb(0x00ff00, 255))]
+    );
+    Ok(())
+}
+
+#[test]
+fn editing_abc_retains_names_and_other_bodies_across_u30_growth()
+-> Result<(), Box<dyn std::error::Error>> {
+    use swf::{DoAbc2, DoAbc2Flag, SwfStr};
+    let mut abc = vec![16, 0, 46, 0, 0, 0, 0, 0, 0, 0, 0, 3];
+    abc.extend([0; 15]);
+    abc.push(3);
+    for m in 0..3 {
+        abc.extend([m, 2, 1, 0, 1, 3, 0x24, m, 0x48, 0, 0]);
+    }
+    let mut movie = Vec::new();
+    let header = Header {
+        version: 13,
+        compression: SwfCompression::None,
+        stage_size: Rectangle::default(),
+        frame_rate: Fixed8::from_f32(12.),
+        num_frames: 1,
+    };
+    swf::write::write_swf(
+        &header,
+        &[
+            Tag::DoAbc2(DoAbc2 {
+                name: SwfStr::from_bytes(b"code"),
+                flags: DoAbc2Flag::from_bits_truncate(1),
+                data: &abc,
+            }),
+            Tag::DoInitAction {
+                id: 45,
+                action_data: &[7, 0],
+            },
+            Tag::ShowFrame,
+        ],
+        &mut movie,
+    )?;
+    let mut editor = SwfEditor::new(SwfIndex::from_bytes(&movie)?);
+    let mut code = vec![0x02; 128];
+    code.extend([0x24, 9, 0x48]);
+    assert!(editor.replace(0, &[1, 2, 3]).is_err());
+    assert!(editor.replace_method(0, 99, &code).is_err());
+    assert!(
+        editor
+            .replace_method(0, 0, &[0x10, 0xfd, 0xff, 0xff])
+            .is_err()
+    );
+    assert!(editor.replace_method(0, 0, &[0xfe]).is_err());
+    for invalid in [
+        &[0x48][..],
+        &[0x26, 0x26, 0x26, 0x48],
+        &[0x26, 0x30, 0x26, 0x30, 0x47],
+        &[0x1d, 0x47],
+        &[0x2c, 1, 0x48],
+        &[0xd1, 0x48],
+        &[0x10, 0, 0, 0],
+        &[0x02],
+        &[0x26, 0x11, 1, 0, 0, 0x26, 0x47],
+    ] {
+        assert!(
+            editor.replace_method(0, 0, invalid).is_err(),
+            "accepted {invalid:x?}"
+        );
+    }
+    assert_eq!(editor.changes().len(), 0);
+    editor.replace(0, &abc)?;
+    editor.replace_method(0, 0, &[0x47, 0x10, 0, 0, 0])?;
+    editor.replace_method(0, 0, &code)?;
+    editor.replace_method(0, 1, &[0x26, 0x48])?;
+    editor.replace(1, &[6, 0])?;
+    assert_eq!(editor.method_code(0, 0)?, code);
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("patched.swf");
+    editor.save_as(&file, CompressionKind::Zlib)?;
+    let saved = SwfEditor::new(SwfIndex::open(&file)?);
+    assert_eq!(saved.method_code(0, 0)?, code);
+    assert_eq!(saved.method_code(0, 1)?, &[0x26, 0x48]);
+    assert_eq!(saved.method_code(0, 2)?, &[0x24, 2, 0x48]);
+    assert_eq!(
+        saved.movie().raw_tag_payload(1),
+        Some([45, 0, 6, 0].as_slice())
+    );
+    let Tag::DoAbc2(script) = saved.movie().decode_tag(0)? else {
+        return Err("missing ABC".into());
+    };
+    assert_eq!(script.name.as_bytes(), b"code");
+    assert_eq!(script.flags.bits(), 1);
+    assert_eq!(disassemble_abc(script.data, "code").error_count(), 0);
+    Ok(())
 }
 
 #[test]

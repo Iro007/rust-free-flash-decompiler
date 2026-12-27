@@ -1,5 +1,7 @@
-use clap::{Parser, Subcommand};
-use rffd_core::{AssetFilter, SwfIndex, Vm, extract_assets, peak_rss_kb};
+use clap::{Parser, Subcommand, ValueEnum};
+use rffd_core::{
+    AssetFilter, CompressionKind, Replacement, SwfEditor, SwfIndex, Vm, extract_assets, peak_rss_kb,
+};
 use rffd_decompiler::{Limits, SourceOptions};
 use rffd_deobf::DeobfPipeline;
 use rffd_unpack::{UnpackLimits, extract_nested, scan_nested_swfs};
@@ -24,6 +26,38 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// List the zero-based top-level tag indices used by dump and edit.
+    Tags {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write one original item in replacement format, or a raw read-only tag payload.
+    Dump {
+        file: PathBuf,
+        #[arg(long)]
+        tag: usize,
+        /// Extract only the AVM2 code bytes of a method.
+        #[arg(long)]
+        method: Option<usize>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Apply replacements in order and save a verified new movie.
+    Edit {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// TAG=FILE or TAG:METHOD=FILE. Repeat for multiple changes.
+        #[arg(long, value_name = "PATCH")]
+        replace: Vec<String>,
+        /// Preserve the source codec by default.
+        #[arg(long, value_enum, ignore_case = true)]
+        compression: Option<Codec>,
+        /// Explicitly upgrade the SWF version (may change player behavior).
+        #[arg(long)]
+        swf_version: Option<u8>,
+    },
     /// Inspect SWF header, tag histogram, AVM1/AVM2 presence, nested SWFs, and peak RSS.
     Info {
         /// Path to the input SWF file.
@@ -106,6 +140,13 @@ enum Commands {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Codec {
+    Fws,
+    Cws,
+    Zws,
+}
+
 #[derive(Serialize)]
 struct InfoOutput {
     file: String,
@@ -159,6 +200,89 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Commands::Tags { file, json } => {
+            let movie = SwfIndex::open(file)?;
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            if json {
+                serde_json::to_writer(&mut out, movie.tags())?;
+                writeln!(out)?;
+            } else {
+                writeln!(
+                    out,
+                    "{:>7}  {:>5}  {:>10}  {:>10}  {:<27} Replacement",
+                    "Index", "Code", "Offset", "Bytes", "Tag"
+                )?;
+                for tag in movie.tags() {
+                    let kind = Replacement::for_code(tag.code)
+                        .map(|k| format!("{k:?}"))
+                        .unwrap_or_default();
+                    writeln!(
+                        out,
+                        "{:>7}  {:>5}  {:>10}  {:>10}  {:<27} {kind}",
+                        tag.index,
+                        tag.code,
+                        tag.header_offset,
+                        tag.data_len,
+                        tag.name()
+                    )?;
+                }
+            }
+            out.flush()?;
+            Ok(())
+        }
+        Commands::Dump {
+            file,
+            tag,
+            method,
+            output,
+        } => {
+            let editor = SwfEditor::new(SwfIndex::open(file)?);
+            let bytes = match method {
+                Some(m) => std::borrow::Cow::Borrowed(editor.method_code(tag, m)?),
+                None => editor.original_item(tag)?,
+            };
+            fs::File::create_new(output)?.write_all(&bytes)?;
+            Ok(())
+        }
+        Commands::Edit {
+            file,
+            output,
+            replace,
+            compression,
+            swf_version,
+        } => {
+            let mut editor = SwfEditor::new(SwfIndex::open(file)?);
+            for patch in replace {
+                let (at, path) = patch
+                    .split_once('=')
+                    .ok_or("expected TAG=FILE or TAG:METHOD=FILE")?;
+                let (tag, method) = match at.split_once(':') {
+                    Some((tag, method)) => (tag, Some(method.parse()?)),
+                    None => (at, None),
+                };
+                editor.replace_file(tag.parse()?, method, Path::new(path))?;
+            }
+            let header = editor.movie().header();
+            let compression = match compression {
+                Some(Codec::Fws) => CompressionKind::None,
+                Some(Codec::Cws) => CompressionKind::Zlib,
+                Some(Codec::Zws) => CompressionKind::Lzma,
+                None => header.compression,
+            };
+            editor.save_with_version(
+                &output,
+                compression,
+                swf_version.unwrap_or(header.version),
+            )?;
+            writeln!(
+                io::stdout().lock(),
+                "Saved and verified {} ({} changed tags, {})",
+                output.display(),
+                editor.changes().len(),
+                compression.as_magic()
+            )?;
+            Ok(())
+        }
         Commands::Info { file, json } => cmd_info(&file, json),
         Commands::Export {
             file,
