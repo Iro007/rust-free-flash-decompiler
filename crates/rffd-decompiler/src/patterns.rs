@@ -163,12 +163,23 @@ impl Ladder<'_> {
         let mut subject = None;
         let mut result = Vec::new();
         loop {
+            if at == first && !skipped.is_empty() {
+                return None;
+            }
             if at != first
                 && (self.pred[at.0].len() != 1
                     || !skipped.insert(at)
                     || !self.plan.code[at.0].lines.is_empty())
             {
                 return None;
+            }
+            if let Exit::Jump(next) = self.plan.code[at.0].exit
+                && at != first
+                && !self.plan.moves.contains_key(&(at, next))
+            {
+                result.push((None, target(next)?));
+                skipped.insert(next);
+                break;
             }
             let Exit::Branch { yes, no, .. } = self.plan.code[at.0].exit else {
                 return None;

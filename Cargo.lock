@@ -701,6 +701,7 @@ dependencies = [
  "flate2",
  "rffd-core",
  "rffd-decompiler",
+ "rffd-deobf",
  "rffd-unpack",
  "serde",
  "serde_json",
@@ -741,6 +742,7 @@ dependencies = [
 name = "rffd-deobf"
 version = "0.1.0"
 dependencies = [
+ "rffd-core",
  "rffd-decompiler",
  "serde",
  "thiserror",

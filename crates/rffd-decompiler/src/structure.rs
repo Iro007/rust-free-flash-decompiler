@@ -54,7 +54,7 @@ pub(crate) fn recover(
                 .push(r.clone());
         }
     }
-    let visited = crate::patterns::switches(ir, dom, &pred, plan, budget)?;
+    let consumed = crate::patterns::switches(ir, dom, &pred, plan, budget)?;
     let mut w = Writer {
         ir,
         post,
@@ -62,7 +62,7 @@ pub(crate) fn recover(
         budget,
         loops,
         protected,
-        visited,
+        visited: consumed.clone(),
         active_loop: None,
         out: String::new(),
     };
@@ -84,7 +84,7 @@ pub(crate) fn recover(
             .warnings
             .push(format!("Explicit block dispatch: {e}"));
         w.out.clear();
-        w.dispatch(&dom.order)?;
+        w.dispatch(&dom.order, &consumed)?;
     }
     let mut text = String::new();
     let referenced = w
@@ -490,6 +490,7 @@ impl Writer<'_> {
                 self.lines(id, depth + 1)?;
                 self.edge(id, target, Some(id), depth + 1)?;
                 self.line(depth, "}")?;
+                self.unreachable_tail(depth)?;
                 Ok(None)
             }
             _ => Err(unsupported("loop headed by a switch")),
@@ -580,17 +581,29 @@ impl Writer<'_> {
         self.line(depth, "continue;")
     }
 
-    fn dispatch(&mut self, order: &[Id]) -> Result<()> {
+    // Strict AS3 compilers require a terminal even after an infinite loop.
+    fn unreachable_tail(&mut self, depth: usize) -> Result<()> {
+        if self.plan.vm == Vm::Avm2 {
+            self.line(depth, "throw new Error(\"Unreachable loop exit\");")?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, order: &[Id], consumed: &HashSet<Id>) -> Result<()> {
         self.plan.declarations.insert("__rffd_pc".into(), Type::Int);
         self.line(0, &format!("__rffd_pc = {};", self.ir.cfg.entry.0))?;
         self.line(0, "while (__rffd_pc >= 0) {")?;
         self.line(1, "switch (__rffd_pc) {")?;
-        for &id in order {
+        let mut falls_through = false;
+        for &id in order.iter().filter(|id| !consumed.contains(id)) {
             self.budget.spend(1)?;
             self.line(2, &format!("case {}:", id.0))?;
             self.lines(id, 3)?;
             match self.plan.code[id.0].exit.clone() {
-                Exit::End => self.line(3, "__rffd_pc = -1;\nbreak;")?,
+                Exit::End => {
+                    falls_through = true;
+                    self.line(3, "__rffd_pc = -1;\nbreak;")?;
+                }
                 Exit::Return(value) => self.line(
                     3,
                     &value.map_or_else(|| "return;".into(), |s| format!("return {s};")),
@@ -621,6 +634,10 @@ impl Writer<'_> {
             }
         }
         self.line(1, "}")?;
-        self.line(0, "}")
+        self.line(0, "}")?;
+        if !falls_through {
+            self.unreachable_tail(0)?;
+        }
+        Ok(())
     }
 }

@@ -11,5 +11,8 @@ rffd-decompiler = { path = "../rffd-decompiler" }
 serde.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+rffd-core = { path = "../rffd-core" }
+
 [lints]
 workspace = true

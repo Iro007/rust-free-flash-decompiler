@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use rffd_core::{AssetFilter, SwfIndex, Vm, extract_assets, peak_rss_kb};
 use rffd_decompiler::{Limits, SourceOptions};
+use rffd_deobf::DeobfPipeline;
 use rffd_unpack::scan_nested_swfs;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -69,6 +70,9 @@ enum Commands {
         /// Wall-clock budget for each method.
         #[arg(long, default_value_t = 2000)]
         timeout_ms: u64,
+        /// Simplify SSA, constant branches and pure switch dispatchers.
+        #[arg(long)]
+        deobfuscate: bool,
         /// Emit machine-readable counts alongside exported files.
         #[arg(long, requires = "output")]
         json: bool,
@@ -157,14 +161,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             avm1,
             avm2,
             timeout_ms,
+            deobfuscate,
             json,
         } => {
+            let pipeline = DeobfPipeline::default();
             let options = SourceOptions {
                 limits: Limits {
                     timeout: Duration::from_millis(timeout_ms),
                     ..Limits::default()
                 },
-                transform: None,
+                transform: deobfuscate.then_some(&pipeline),
             };
             cmd_decompile(&file, output.as_deref(), avm1, avm2, json, options)
         }
