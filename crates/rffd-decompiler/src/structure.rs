@@ -120,7 +120,7 @@ struct Writer<'a> {
     loops: HashMap<Id, HashSet<Id>>,
     protected: BTreeMap<usize, BTreeMap<usize, Vec<Region>>>,
     visited: HashSet<Id>,
-    active_loop: Option<(Id, Id)>,
+    active_loop: Option<(Id, Id, bool)>,
     out: String,
 }
 
@@ -166,13 +166,18 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn loop_control(&self, to: Id) -> Option<(&'static str, Id)> {
-        let (latch, exit) = self.active_loop?;
+    fn loop_control(&self, to: Id) -> Option<(String, Id)> {
+        let (latch, exit, labeled) = self.active_loop?;
         let control = |dest| {
             if dest == latch {
-                Some(("continue;", latch))
+                Some(("continue;".into(), latch))
             } else if dest == exit {
-                Some(("break;", exit))
+                let statement = if labeled {
+                    format!("break __rffd_loop{};", latch.0)
+                } else {
+                    "break;".into()
+                };
+                Some((statement, exit))
             } else {
                 None
             }
@@ -201,10 +206,10 @@ impl Writer<'_> {
         }
         while Some(id) != stop {
             self.budget.spend(1)?;
-            if let Some((latch, exit)) = self.active_loop
-                && (id == latch || id == exit)
+            if let Some((keyword, dest)) = self.loop_control(id)
+                && dest == id
             {
-                self.line(depth, if id == latch { "continue;" } else { "break;" })?;
+                self.line(depth, &keyword)?;
                 return Ok(false);
             }
             let offset = self.ir.cfg.blocks[id.0].start_offset;
@@ -260,7 +265,7 @@ impl Writer<'_> {
                             self.visited.insert(first);
                             self.moves(first, dest, depth + 1)?;
                         }
-                        self.line(depth + 1, keyword)?;
+                        self.line(depth + 1, &keyword)?;
                         self.line(depth, "}")?;
                         self.moves(id, other, depth)?;
                         id = other;
@@ -268,7 +273,7 @@ impl Writer<'_> {
                     }
                     let join = self.post.immediate[id.0]
                         .filter(|&j| !self.visited.contains(&j) || Some(j) == stop)
-                        .filter(|&j| self.active_loop.is_none_or(|(_, exit)| j != exit));
+                        .filter(|&j| self.active_loop.is_none_or(|(_, exit, _)| j != exit));
                     if let Some(next) = join
                         && self.conditional(id, next, depth)?
                     {
@@ -306,14 +311,9 @@ impl Writer<'_> {
                     id = next;
                 }
                 Exit::Switch { test, arms } => {
-                    let join = self.post.immediate[id.0];
-                    // A bare break inside a switch exits the switch, not its
-                    // enclosing loop. Only emit arms that rejoin inside it.
-                    if let Some((_, exit)) = self.active_loop
-                        && join.is_none_or(|next| self.post.dominates(next, exit))
-                    {
-                        return Err(unsupported("switch across loop exit"));
-                    }
+                    let join = self.post.immediate[id.0]
+                        .filter(|&j| !self.visited.contains(&j) || Some(j) == stop)
+                        .filter(|&j| self.active_loop.is_none_or(|(_, exit, _)| j != exit));
                     self.line(depth, &format!("switch ({}) {{", test.text))?;
                     let mut groups = BTreeMap::<Id, Vec<Option<String>>>::new();
                     for (label, target) in arms {
@@ -452,6 +452,17 @@ impl Writer<'_> {
                             self.visited.insert(latch);
                         }
                     }
+                    // Post-dominance omits nonterminating exits. Make the
+                    // target of a loop break explicit even inside switch arms.
+                    self.budget.spend(self.plan.code.len())?;
+                    let labeled = self
+                        .plan
+                        .code
+                        .iter()
+                        .any(|b| matches!(b.exit, Exit::Switch { .. }));
+                    if labeled {
+                        self.line(depth, &format!("__rffd_loop{}:", latch.0))?;
+                    }
                     if let Some(enumeration) = self.plan.enumeration.get(&id) {
                         if !simple || body != yes {
                             return Err(unsupported("noncanonical enumeration"));
@@ -466,7 +477,7 @@ impl Writer<'_> {
                         self.lines(id, depth + 1)?;
                         self.line(depth + 1, &format!("if (!({test})) break;"))?;
                     }
-                    let outer = self.active_loop.replace((latch, after));
+                    let outer = self.active_loop.replace((latch, after, labeled));
                     self.edge(id, body, Some(latch), depth + 1)?;
                     self.active_loop = outer;
                     self.line(depth, "}")?;

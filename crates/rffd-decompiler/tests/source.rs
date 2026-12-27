@@ -75,6 +75,21 @@ fn precedence_postfix_and_enumeration() -> Result<()> {
 }
 
 #[test]
+fn switch_break_to_nonterminating_loop_exit_is_not_a_case_break() -> Result<()> {
+    // while (n) { switch (n) { case 1: break outer; } if (n) return 1; }
+    // for (;;) {}
+    let text = source(&[
+        0xd1, 0x12, 21, 0, 0, 0xd1, 0x1b, 11, 0, 0, 1, 11, 0, 0, 20, 0, 0, 0xd1, 0x11, 8, 0, 0,
+        0x10, 0xe6, 255, 255, 0x10, 0xfc, 255, 255, 0x24, 1, 0x48,
+    ])?;
+    assert!(
+        text.contains("break __rffd_loop") && text.contains("return 1;"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn switch_arms_rejoin_inside_enumeration() -> Result<()> {
     let text = source(&[
         0x24, 0, 0xd6, 0x32, 1, 2, 0x12, 26, 0, 0, 0xd1, 0xd2, 0x23, 0x73, 0x1b, 15, 0, 0, 0, 8, 0,
