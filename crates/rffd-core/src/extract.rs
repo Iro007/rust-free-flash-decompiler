@@ -417,6 +417,10 @@ fn write_encoded_image(
     Ok(())
 }
 
+/// Maximum lossless bitmap pixel count (16,777,216 pixels = 4096x4096 = 64 MiB RGBA),
+/// matching Flash Player's BitmapData pixel limit to prevent OOM on crafted SWFs.
+pub const MAX_LOSSLESS_PIXELS: usize = 16 * 1024 * 1024;
+
 /// Decode `DefineBitsLossless` / `DefineBitsLossless2` zlib pixel buffer into PNG bytes.
 fn lossless_to_png(bmp: &DefineBitsLossless<'_>) -> Result<Vec<u8>, RffdError> {
     let width = u32::from(bmp.width);
@@ -424,19 +428,24 @@ fn lossless_to_png(bmp: &DefineBitsLossless<'_>) -> Result<Vec<u8>, RffdError> {
     if width == 0 || height == 0 {
         return Err(RffdError::ImageEncode("zero-dimension lossless bitmap".into()));
     }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| RffdError::ImageEncode("bitmap dimensions overflow".into()))?;
+    if pixel_count > MAX_LOSSLESS_PIXELS {
+        return Err(RffdError::ImageEncode(format!(
+            "lossless bitmap {width}x{height} ({pixel_count} px) exceeds safety limit ({MAX_LOSSLESS_PIXELS} px)"
+        )));
+    }
     let has_alpha = bmp.version == 2;
 
     let mut raw = Vec::new();
-    let max_raw = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4)
-        .saturating_add(2048);
+    let max_raw = pixel_count.saturating_mul(4).saturating_add(2048);
     let mut decoder = ZlibDecoder::new(bmp.data.as_ref()).take(max_raw as u64);
     decoder
         .read_to_end(&mut raw)
         .map_err(|e| RffdError::ImageEncode(format!("zlib decode failed: {e}")))?;
 
-    let mut rgba = vec![0u8; (width as usize).saturating_mul(height as usize).saturating_mul(4)];
+    let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
 
     match bmp.format {
         BitmapFormat::ColorMap8 { num_colors } => {
