@@ -72,6 +72,10 @@ fn may_throw(op: &Op) -> bool {
             | ReturnVoid
             | StrictEquals
             | Not
+            | ConvertB
+            | CoerceB
+            | CoerceA
+            | TypeOf
     )
 }
 

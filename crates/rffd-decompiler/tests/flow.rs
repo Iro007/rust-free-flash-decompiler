@@ -180,6 +180,34 @@ fn normal_entry_to_catch_preserves_the_ordinary_operand_stack() -> Result<()> {
 }
 
 #[test]
+fn total_conversions_do_not_add_a_post_assignment_exception_path() -> Result<()> {
+    for op in [0x76, 0x81, 0x82, 0x95] {
+        let raw = abc(
+            &[0xd0, 0x66, 5, 0xd5, 0xd1, op, 0x29, 0x47, 0x29, 0xd1, 0x48],
+            &[Exception {
+                from: 0,
+                to: 7,
+                target: 8,
+                ty: 6,
+                name: 7,
+            }],
+        );
+        let ir = lift_avm2(&Abc::parse(&raw)?, 0, &mut Budget::default())?;
+        assert!(ir.cfg.blocks[1].successor(E::ExceptionHandler).is_none());
+        let original = ir.instructions().find_map(|i| match i {
+            I::Local {
+                dest, register: 1, ..
+            } => Some(*dest),
+            _ => None,
+        });
+        assert!(
+            matches!(ir.instructions().last(), Some(I::Return {value}) if *value == original && value.is_some())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn catch_cannot_observe_a_future_register_write() -> Result<()> {
     for (code, end) in [
         (&[0xd0, 0x66, 5, 0xd5, 0x47, 0x29, 0xd1, 0x48][..], 4),
