@@ -1,0 +1,153 @@
+{
+  "environment": {
+    "os": "Linux 6.8.0-1060-aws (x86_64)",
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "cpu_cores": 8,
+    "ram_gb": 31.3,
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "rffd_version": "0.1.0",
+    "java": "openjdk version \"17.0.21.1\" 2026-11-17",
+    "jpexs_version": "ffdec.jar",
+    "jpexs_available": true,
+    "runs_per_fixture": 3,
+    "rss_method": "/usr/bin/time -v"
+  },
+  "fixtures": [
+    {
+      "name": "01_small_avm1.swf",
+      "size_bytes": 238,
+      "export": {
+        "rffd": {
+          "median_ms": 3.0,
+          "min_ms": 2.83,
+          "max_ms": 3.13,
+          "peak_rss_mb": 2.88,
+          "extracted_files": 4,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 587.18,
+          "min_ms": 584.05,
+          "max_ms": 592.66,
+          "peak_rss_mb": 125.44,
+          "extracted_files": 4,
+          "errors": 0
+        }
+      },
+      "inspect": {
+        "rffd": {
+          "median_ms": 2.17,
+          "peak_rss_mb": 2.88,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 465.49,
+          "peak_rss_mb": 103.54,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "02_medium_avm2.swf",
+      "size_bytes": 1233,
+      "export": {
+        "rffd": {
+          "median_ms": 4.0,
+          "min_ms": 3.91,
+          "max_ms": 4.28,
+          "peak_rss_mb": 3.25,
+          "extracted_files": 2,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 1127.28,
+          "min_ms": 1077.28,
+          "max_ms": 1134.12,
+          "peak_rss_mb": 339.41,
+          "extracted_files": 26,
+          "errors": 0
+        }
+      },
+      "inspect": {
+        "rffd": {
+          "median_ms": 2.4,
+          "peak_rss_mb": 3.0,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 551.94,
+          "peak_rss_mb": 121.35,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "03_large_multi_asset.swf",
+      "size_bytes": 14471260,
+      "export": {
+        "rffd": {
+          "median_ms": 10.37,
+          "min_ms": 9.53,
+          "max_ms": 11.18,
+          "peak_rss_mb": 19.5,
+          "extracted_files": 253,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 1505.21,
+          "min_ms": 1483.83,
+          "max_ms": 1719.89,
+          "peak_rss_mb": 453.34,
+          "extracted_files": 263,
+          "errors": 0
+        }
+      },
+      "inspect": {
+        "rffd": {
+          "median_ms": 14.03,
+          "peak_rss_mb": 16.62,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 686.43,
+          "peak_rss_mb": 166.38,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "04_nested_packed.swf",
+      "size_bytes": 565,
+      "export": {
+        "rffd": {
+          "median_ms": 2.82,
+          "min_ms": 2.79,
+          "max_ms": 3.57,
+          "peak_rss_mb": 2.88,
+          "extracted_files": 3,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 1017.98,
+          "min_ms": 1008.93,
+          "max_ms": 1044.2,
+          "peak_rss_mb": 289.7,
+          "extracted_files": 5,
+          "errors": 0
+        }
+      },
+      "inspect": {
+        "rffd": {
+          "median_ms": 2.3,
+          "peak_rss_mb": 2.88,
+          "errors": 0
+        },
+        "jpexs": {
+          "median_ms": 498.24,
+          "peak_rss_mb": 120.72,
+          "errors": 0
+        }
+      }
+    }
+  ]
+}

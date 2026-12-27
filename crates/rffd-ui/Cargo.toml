@@ -1,0 +1,24 @@
+[package]
+name = "rffd-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native tag browser and incremental editor for rffd"
+
+[dependencies]
+rffd-core = { path = "../rffd-core" }
+rffd-decompiler = { path = "../rffd-decompiler" }
+rffd-deobf = { path = "../rffd-deobf" }
+rffd-unpack = { path = "../rffd-unpack" }
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui-file-dialog = { version = "0.11", default-features = false }
+resvg.workspace = true
+swf.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

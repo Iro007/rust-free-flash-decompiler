@@ -1,0 +1,5 @@
+/target
+/benches/corpus
+/benches/out_*
+*.swp
+.DS_Store

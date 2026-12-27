@@ -1,0 +1,18 @@
+[package]
+name = "rffd-deobf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Modular deobfuscation pass framework for rffd"
+
+[dependencies]
+rffd-decompiler = { path = "../rffd-decompiler" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rffd-core = { path = "../rffd-core" }
+
+[lints]
+workspace = true
