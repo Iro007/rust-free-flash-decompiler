@@ -53,7 +53,7 @@ impl Container {
         let used = if self == Self::Gzip {
             let mut stream = input;
             GzDecoder::new(&mut stream)
-                .take(limit as u64 + 1)
+                .take((limit - out.len()) as u64 + 1)
                 .read_to_end(out)?;
             input.len() - stream.len()
         } else {
@@ -201,18 +201,32 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
             }
             let mut raw_start = 0;
             if container != Container::Raw {
-                let Some(limit) = self.allowance() else { break };
                 let mut decoded = Vec::new();
                 origin.container = container;
-                let result = container.decode(&data[..data.len().min(limit)], limit, &mut decoded);
-                self.report.charged_bytes += decoded.len().min(limit);
-                match result {
-                    Ok(used) => {
-                        self.scan(origin, &decoded, 0)?;
-                        raw_start = used;
+                loop {
+                    let Some(limit) = self.allowance() else { break };
+                    let prior = decoded.len();
+                    let cap = (prior + limit).min(self.report.limits.max_movie_bytes);
+                    let input = &data[raw_start..];
+                    let result =
+                        container.decode(&input[..input.len().min(limit)], cap, &mut decoded);
+                    self.report.charged_bytes += (decoded.len() - prior).min(cap - prior);
+                    match result {
+                        Ok(used) => raw_start += used,
+                        Err(e) => {
+                            decoded.truncate(prior);
+                            self.issue(origin, raw_start, e);
+                            break;
+                        }
                     }
-                    Err(e) => self.issue(origin, 0, e),
+                    // A single movie may span several gzip members.
+                    if container != Container::Gzip
+                        || Container::detect(&data[raw_start..]) != Container::Gzip
+                    {
+                        break;
+                    }
                 }
+                self.scan(origin, &decoded, 0)?;
                 origin.container = Container::Raw;
             }
             self.scan(origin, data, raw_start)?;

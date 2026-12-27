@@ -121,6 +121,46 @@ fn wrapper_validation_and_limits_are_aggregate() -> Result {
 }
 
 #[test]
+fn gzip_members_share_a_stream_and_leave_a_raw_trailer() -> Result {
+    use flate2::{Compression, write::GzEncoder};
+    let a = movie(SwfCompression::Zlib, &[])?;
+    let b = movie(SwfCompression::None, &[])?;
+    let mut blob = vec![];
+    for part in [b"prefix".as_slice(), &a[..9], &a[9..], &b] {
+        let mut gz = GzEncoder::new(&mut blob, Compression::default());
+        gz.write_all(part)?;
+        gz.finish()?;
+    }
+    let trailer = blob.len();
+    blob.extend(&a);
+    let index = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&blob])?)?;
+    let report = visit_nested(&index, UnpackLimits::default(), |_, _| Ok(()))?;
+    assert_eq!(
+        report
+            .movies
+            .iter()
+            .map(|m| (m.container, m.offset))
+            .collect::<Vec<_>>(),
+        [
+            (Container::Gzip, 6),
+            (Container::Gzip, 6 + a.len()),
+            (Container::Raw, trailer)
+        ]
+    );
+    let report = visit_nested(
+        &index,
+        UnpackLimits {
+            max_candidates: 2,
+            ..Default::default()
+        },
+        |_, _| Ok(()),
+    )?;
+    assert_eq!(report.stopped, Some("candidate count"));
+    assert_eq!(report.attempts, 2);
+    Ok(())
+}
+
+#[test]
 fn bad_length_and_fake_headers_do_not_hide_later_siblings() -> Result {
     let good = movie(SwfCompression::None, &[])?;
     let mut fake = good.clone();
