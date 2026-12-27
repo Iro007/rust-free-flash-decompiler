@@ -288,17 +288,47 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                 break;
             }
             origin.zip_entry = Some(i);
-            let entry = match zip::read::read_zipfile_from_stream(&mut reader) {
+            let mut header = [0; 30];
+            let read = reader.read_exact(&mut header);
+            if read.is_ok() && &header[..4] == b"PK\x01\x02" {
+                break;
+            }
+            let Some(limit) = self.allowance() else { break };
+            if let Err(e) = read {
+                self.issue(origin, 0, e);
+                break;
+            }
+            // The stream API errors before constructing a draining ZipFile for
+            // unsupported methods. Skip only when the local boundary is known.
+            let method = u16::from_le_bytes([header[8], header[9]]);
+            let compressed = u32::from_le_bytes([header[18], header[19], header[20], header[21]]);
+            if &header[..4] == b"PK\x03\x04"
+                && !matches!(method, 0 | 8)
+                && header[6] & 0x09 == 0
+                && compressed != u32::MAX
+            {
+                let name = u16::from_le_bytes([header[26], header[27]]);
+                let extra = u16::from_le_bytes([header[28], header[29]]);
+                let skip = u64::from(compressed) + u64::from(name) + u64::from(extra);
+                self.issue(
+                    origin,
+                    0,
+                    format!("unsupported ZIP compression method {method}"),
+                );
+                if io::copy(&mut reader.by_ref().take(skip), &mut io::sink())? != skip {
+                    break;
+                }
+                continue;
+            }
+            let mut stream = header.as_slice().chain(&mut reader);
+            let entry = match zip::read::read_zipfile_from_stream(&mut stream) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => break,
                 Err(e) => {
-                    if self.allowance().is_some() {
-                        self.issue(origin, 0, e);
-                    }
+                    self.issue(origin, 0, e);
                     break;
                 }
             };
-            let Some(limit) = self.allowance() else { break };
             let declared = entry.size();
             if declared > limit as u64 {
                 self.issue(origin, 0, "ZIP entry exceeds remaining byte budget");

@@ -76,6 +76,24 @@ fn streams_zip_members_without_using_their_names() -> Result {
 }
 
 #[test]
+fn unsupported_zip_method_does_not_hide_the_next_entry() -> Result {
+    let data = movie(SwfCompression::None, &[])?;
+    let mut zip = archive(&data)?;
+    zip[8..10].copy_from_slice(&12u16.to_le_bytes());
+    let outer = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&zip])?)?;
+    let result = visit_nested(&outer, UnpackLimits::default(), |_, bytes| {
+        assert_eq!(bytes, data);
+        Ok(())
+    })?;
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(result.issues[0].zip_entry, Some(0));
+    assert_eq!(result.movies.len(), 1);
+    assert_eq!(result.movies[0].zip_entry, Some(1));
+    assert_eq!(result.attempts, 3);
+    Ok(())
+}
+
+#[test]
 fn zip_checks_sizes_crc_limits_and_rejects_protected_entries() -> Result {
     let data = movie(SwfCompression::None, &[])?;
     let zip = archive(&data)?;
