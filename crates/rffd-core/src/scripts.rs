@@ -71,7 +71,7 @@ impl SwfIndex {
     }
 }
 
-fn collect<'a>(
+pub(crate) fn collect<'a>(
     tag: &Tag<'a>,
     version: u8,
     index: usize,

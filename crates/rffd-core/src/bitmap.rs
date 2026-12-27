@@ -42,6 +42,7 @@ impl Bitmap<'_> {
 /// Maps character IDs to tag indices; no bitmap is decoded to build this map.
 pub struct BitmapLibrary<'a> {
     movie: &'a SwfIndex,
+    edits: Option<&'a crate::SwfEditor>,
     tables: Option<&'a [u8]>,
     ids: HashMap<u16, usize>,
 }
@@ -61,7 +62,20 @@ impl<'a> BitmapLibrary<'a> {
                 ids.insert(u16::from_le_bytes(*bytes), tag.index);
             }
         }
-        Self { movie, tables, ids }
+        Self {
+            movie,
+            edits: None,
+            tables,
+            ids,
+        }
+    }
+
+    /// Replacements keep the original IDs, including bitmap fills in shapes.
+    pub fn for_editor(edits: &'a crate::SwfEditor) -> Self {
+        Self {
+            edits: Some(edits),
+            ..Self::new(edits.movie())
+        }
     }
 
     pub fn get(&self, id: u16) -> Result<Bitmap<'a>, RffdError> {
@@ -73,7 +87,11 @@ impl<'a> BitmapLibrary<'a> {
     }
 
     pub fn at_tag(&self, tag_index: usize) -> Result<Bitmap<'a>, RffdError> {
-        let (id, data) = match self.movie.decode_tag(tag_index)? {
+        let tag = match self.edits {
+            Some(edits) => edits.decode_tag(tag_index)?,
+            None => self.movie.decode_tag(tag_index)?,
+        };
+        let (id, data) = match tag {
             Tag::DefineBits { id, jpeg_data } => {
                 let data = clean_jpeg(jpeg_data);
                 let bytes = match self.tables {

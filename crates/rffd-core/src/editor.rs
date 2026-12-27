@@ -208,6 +208,43 @@ impl SwfEditor {
         self.patches.contains_key(&index)
     }
 
+    /// The staged code and payload. No serialization or whole-movie copy is needed.
+    pub fn payload(&self, index: usize) -> Result<(u16, &[u8])> {
+        if let Some(record) = self.patches.get(&index) {
+            let header = u16::from_le_bytes([record[0], record[1]]);
+            let start = if header & 63 == 63 { 6 } else { 2 };
+            return Ok((header >> 6, &record[start..]));
+        }
+        self.original(index).map(|(tag, bytes)| (tag.code, bytes))
+    }
+
+    pub fn decode_tag(&self, index: usize) -> Result<swf::Tag<'_>> {
+        let Some(record) = self.patches.get(&index) else {
+            return self.source.decode_tag(index);
+        };
+        let version = self.source.header().version;
+        std::panic::catch_unwind(|| swf::read::Reader::new(record, version).read_tag())
+            .map_err(|_| invalid("invalid staged tag"))?
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    pub fn scripts_at(&self, index: usize) -> Result<Vec<crate::Script<'_>>> {
+        if !self.changed(index) {
+            return self.source.scripts_at(index);
+        }
+        let mut scripts = Vec::new();
+        if crate::scripts::is_script_tag(self.payload(index)?.0) {
+            crate::scripts::collect(
+                &self.decode_tag(index)?,
+                self.source.header().version,
+                index,
+                "",
+                &mut scripts,
+            )?;
+        }
+        Ok(scripts)
+    }
+
     pub fn revert(&mut self, index: usize) -> bool {
         if let Some(old) = self.patches.remove(&index) {
             let tag = &self.source.tags()[index];
@@ -247,16 +284,20 @@ impl SwfEditor {
         Ok(Cow::Borrowed(&payload[prefix_len(tag.code, payload)?..]))
     }
 
+    pub fn item(&self, index: usize) -> Result<Cow<'_, [u8]>> {
+        let (code, payload) = self.payload(index)?;
+        if is_bitmap(code) {
+            return Ok(BitmapLibrary::for_editor(self).at_tag(index)?.data);
+        }
+        Ok(Cow::Borrowed(&payload[prefix_len(code, payload)?..]))
+    }
+
     fn abc_data(&self, index: usize) -> Result<&[u8]> {
-        let (tag, original) = self.original(index)?;
-        if !matches!(tag.code, 72 | 82) {
+        let (code, payload) = self.payload(index)?;
+        if !matches!(code, 72 | 82) {
             return Err(invalid("expected DoABC or DoABC2"));
         }
-        let payload = match self.patches.get(&index) {
-            Some(r) => &r[if r[0] & 63 == 63 { 6 } else { 2 }..],
-            None => original,
-        };
-        Ok(&payload[prefix_len(tag.code, payload)?..])
+        Ok(&payload[prefix_len(code, payload)?..])
     }
 
     pub fn method_code(&self, index: usize, method: usize) -> Result<&[u8]> {

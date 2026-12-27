@@ -140,6 +140,8 @@ fn edit_preserves_original_records_and_refuses_to_overwrite()
         assert_eq!(editor.changes().collect::<Vec<_>>(), [4, 5]);
         assert_eq!(untouched.changes().len(), 0);
         assert_eq!(editor.original_item(4)?.as_ref(), b"test_binary_payload");
+        assert_eq!(editor.item(4)?.as_ref(), &[0x42; 512]);
+        assert_eq!(editor.scripts_at(5)?[0].data, &[6, 0]);
         assert!(editor.save_as(&source, CompressionKind::None).is_err());
         assert_eq!(std::fs::read(&source)?, original);
         for output in [
@@ -194,6 +196,10 @@ fn edits_validate_images_and_shapes_and_retain_target_ids() -> Result<(), Box<dy
         ExtendedColorType::Rgba8,
     )?;
     editor.replace(2, &png)?;
+    assert_eq!(
+        BitmapLibrary::for_editor(&editor).get(2)?.dimensions()?,
+        (2, 1)
+    );
     let mut donor = editor.original_item(1)?.into_owned();
     donor[0] = 42;
     let rgb = donor
@@ -291,6 +297,7 @@ fn editing_abc_retains_names_and_other_bodies_across_u30_growth()
     editor.replace_method(0, 1, &[0x26, 0x48])?;
     editor.replace(1, &[6, 0])?;
     assert_eq!(editor.method_code(0, 0)?, code);
+    assert_eq!(editor.scripts_at(0)?[0].data, editor.item(0)?.as_ref());
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("patched.swf");
     editor.save_as(&file, CompressionKind::Zlib)?;
