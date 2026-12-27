@@ -1,7 +1,12 @@
 use crate::avm2::{Instruction, MethodDisasm};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use swf::avm1::types::Action;
+
+/// Maximum nesting depth for recursive AVM1 blocks (`DefineFunction`, `With`, `Try`)
+/// to prevent stack or queue exhaustion on adversarial SWFs.
+pub const MAX_AVM1_NESTING_DEPTH: usize = 128;
 
 /// Disassembled AVM1 (ActionScript 1/2) block with fault isolation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,99 +33,131 @@ impl Avm1Disasm {
 
 /// Disassemble a raw AVM1 bytecode slice (`DoAction`, `DoInitAction`, etc.).
 ///
-/// Nested `DefineFunction` / `DefineFunction2` bodies are disassembled into separate
-/// isolated [`MethodDisasm`] blocks so a malformed function body cannot abort the
-/// enclosing script or sibling functions.
+/// Nested `DefineFunction`, `DefineFunction2`, `With`, and `Try` bodies are disassembled
+/// iteratively using a bounded-depth worklist into separate isolated [`MethodDisasm`] blocks
+/// so a malformed or deeply nested block cannot overflow the stack or abort sibling blocks.
 pub fn disassemble_avm1(bytes: &[u8], swf_version: u8, label: &str) -> Avm1Disasm {
     let mut blocks = Vec::new();
     let mut next_id = 0usize;
-    disassemble_block(bytes, swf_version, label.to_string(), &mut next_id, &mut blocks);
+    let mut queue: VecDeque<(String, &[u8], usize)> = VecDeque::new();
+    queue.push_back((label.to_string(), bytes, 0));
+
+    while let Some((name, slice, depth)) = queue.pop_front() {
+        let block_id = next_id;
+        next_id += 1;
+
+        if depth > MAX_AVM1_NESTING_DEPTH {
+            blocks.push(MethodDisasm {
+                method_index: block_id,
+                name,
+                max_stack: 0,
+                local_count: 0,
+                instructions: Vec::new(),
+                error: Some(format!(
+                    "AVM1 nesting depth exceeded limit ({MAX_AVM1_NESTING_DEPTH})"
+                )),
+            });
+            continue;
+        }
+
+        let mut reader = swf::avm1::read::Reader::new(slice, swf_version);
+        let mut instructions = Vec::new();
+        let mut error = None;
+
+        let total_len = slice.len();
+        while !reader.get_ref().is_empty() {
+            let offset = total_len.saturating_sub(reader.get_ref().len());
+            let opcode = reader.get_ref().first().copied().unwrap_or(0);
+
+            match reader.read_action() {
+                Ok(Action::End) => {
+                    instructions.push(Instruction {
+                        offset,
+                        opcode,
+                        mnemonic: "End".to_string(),
+                        operands: String::new(),
+                    });
+                    break;
+                }
+                Ok(action) => {
+                    match &action {
+                        Action::DefineFunction(func) => {
+                            let fn_name = func.name.to_str_lossy(swf::UTF_8).into_owned();
+                            let display = if fn_name.is_empty() {
+                                format!("{name}::anon_{offset:04x}")
+                            } else {
+                                format!("{name}::{fn_name}")
+                            };
+                            queue.push_back((display, func.actions, depth + 1));
+                        }
+                        Action::DefineFunction2(func) => {
+                            let fn_name = func.name.to_str_lossy(swf::UTF_8).into_owned();
+                            let display = if fn_name.is_empty() {
+                                format!("{name}::anon2_{offset:04x}")
+                            } else {
+                                format!("{name}::{fn_name}")
+                            };
+                            queue.push_back((display, func.actions, depth + 1));
+                        }
+                        Action::With(w) => {
+                            queue.push_back((
+                                format!("{name}::with_{offset:04x}"),
+                                w.actions,
+                                depth + 1,
+                            ));
+                        }
+                        Action::Try(t) => {
+                            queue.push_back((
+                                format!("{name}::try_{offset:04x}"),
+                                t.try_body,
+                                depth + 1,
+                            ));
+                            if let Some((_, catch_bytes)) = &t.catch_body {
+                                queue.push_back((
+                                    format!("{name}::catch_{offset:04x}"),
+                                    catch_bytes,
+                                    depth + 1,
+                                ));
+                            }
+                            if let Some(finally_bytes) = t.finally_body {
+                                queue.push_back((
+                                    format!("{name}::finally_{offset:04x}"),
+                                    finally_bytes,
+                                    depth + 1,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    let (mnemonic, operands) = format_avm1_action(&action);
+                    instructions.push(Instruction {
+                        offset,
+                        opcode,
+                        mnemonic,
+                        operands,
+                    });
+                }
+                Err(err) => {
+                    error = Some(format!("AVM1 parse error at 0x{offset:x}: {err}"));
+                    break;
+                }
+            }
+        }
+
+        blocks.push(MethodDisasm {
+            method_index: block_id,
+            name,
+            max_stack: 0,
+            local_count: 0,
+            instructions,
+            error,
+        });
+    }
+
     Avm1Disasm {
         label: label.to_string(),
         blocks,
-    }
-}
-
-fn disassemble_block(
-    bytes: &[u8],
-    swf_version: u8,
-    name: String,
-    next_id: &mut usize,
-    out_blocks: &mut Vec<MethodDisasm>,
-) {
-    let block_id = *next_id;
-    *next_id += 1;
-
-    let mut reader = swf::avm1::read::Reader::new(bytes, swf_version);
-    let mut instructions = Vec::new();
-    let mut nested_functions: Vec<(String, &[u8])> = Vec::new();
-    let mut error = None;
-
-    let total_len = bytes.len();
-    while !reader.get_ref().is_empty() {
-        let offset = total_len.saturating_sub(reader.get_ref().len());
-        let opcode = reader.get_ref().first().copied().unwrap_or(0);
-
-        match reader.read_action() {
-            Ok(Action::End) => {
-                instructions.push(Instruction {
-                    offset,
-                    opcode,
-                    mnemonic: "End".to_string(),
-                    operands: String::new(),
-                });
-                break;
-            }
-            Ok(action) => {
-                // Collect nested functions for isolated disassembly.
-                match &action {
-                    Action::DefineFunction(func) => {
-                        let fn_name = func.name.to_str_lossy(swf::UTF_8).into_owned();
-                        let display = if fn_name.is_empty() {
-                            format!("{name}::anon_{offset:04x}")
-                        } else {
-                            format!("{name}::{fn_name}")
-                        };
-                        nested_functions.push((display, func.actions));
-                    }
-                    Action::DefineFunction2(func) => {
-                        let fn_name = func.name.to_str_lossy(swf::UTF_8).into_owned();
-                        let display = if fn_name.is_empty() {
-                            format!("{name}::anon2_{offset:04x}")
-                        } else {
-                            format!("{name}::{fn_name}")
-                        };
-                        nested_functions.push((display, func.actions));
-                    }
-                    _ => {}
-                }
-
-                let (mnemonic, operands) = format_avm1_action(&action);
-                instructions.push(Instruction {
-                    offset,
-                    opcode,
-                    mnemonic,
-                    operands,
-                });
-            }
-            Err(err) => {
-                error = Some(format!("AVM1 parse error at 0x{offset:x}: {err}"));
-                break;
-            }
-        }
-    }
-
-    out_blocks.push(MethodDisasm {
-        method_index: block_id,
-        name,
-        max_stack: 0,
-        local_count: 0,
-        instructions,
-        error,
-    });
-
-    for (fn_name, fn_bytes) in nested_functions {
-        disassemble_block(fn_bytes, swf_version, fn_name, next_id, out_blocks);
     }
 }
 
@@ -192,6 +229,16 @@ fn format_avm1_action(action: &Action<'_>) -> (String, String) {
                 ),
             )
         }
+        Action::With(w) => ("With".to_string(), format!("[{} bytes]", w.actions.len())),
+        Action::Try(t) => (
+            "Try".to_string(),
+            format!(
+                "try=[{} bytes] catch={} finally={}",
+                t.try_body.len(),
+                t.catch_body.as_ref().map_or(0, |(_, b)| b.len()),
+                t.finally_body.map_or(0, <[u8]>::len)
+            ),
+        ),
         other => {
             let dbg = format!("{other:?}");
             match dbg.split_once(['(', '{', ' ']) {
