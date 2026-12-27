@@ -59,6 +59,10 @@ fn switch_falls_through_to_the_next_arm_without_dispatch() -> Result<()> {
 
 #[test]
 fn increment_converts_dynamic_strings_before_adding() -> Result<()> {
+    let actions = [0x96, 3, 0, 0, b'4', 0, 0x50, 0x26, 0];
+    let script = script(Vm::Avm1, &actions);
+    let result = SourceOptions::default().decompile(&script);
+    assert_eq!(result.files[0].source, "trace(Number(\"4\") + 1);\n");
     assert_eq!(source(&[0x2c, 3, 0x91, 0x48])?, "return +\"n\" + 1;\n");
     assert_eq!(
         source(&[0x2c, 3, 0xc0, 0x48])?,

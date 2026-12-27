@@ -1,5 +1,6 @@
 use flate2::Compression;
-use flate2::write::ZlibEncoder;
+use flate2::write::{GzEncoder, ZlibEncoder};
+use serde_json::json;
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
@@ -8,7 +9,7 @@ use swf::{
     AudioCompression, BitmapFormat, Color, Compression as SwfCompression, DefineBinaryData,
     DefineBitsLossless, DoAbc2, DoAbc2Flag, FileAttributes, FillStyle, Fixed8, Header, LineStyle,
     Point, PointDelta, Rectangle, Shape, ShapeFlag, ShapeRecord, ShapeStyles, Sound, SoundFormat,
-    StyleChangeData, SwfStr, SymbolClassLink, Tag, Twips,
+    StyleChangeData, SwfStr, Tag, Twips,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,20 +23,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let f2 = out_dir.join("02_medium_avm2.swf");
     let f3 = out_dir.join("03_large_multi_asset.swf");
     let f4 = out_dir.join("04_nested_packed.swf");
+    let f5 = out_dir.join("05_timeline_cws.swf");
+    let f6 = out_dir.join("06_classes_zws.swf");
+    let f7 = out_dir.join("07_binary_112m.swf");
+    let f8 = out_dir.join("08_layers.swf");
 
     write_small_avm1(&f1)?;
-    write_medium_avm2(&f2)?;
+    write_classes(&f2, 24, 4, SwfCompression::Zlib)?;
     write_large_multi_asset(&f3)?;
     write_nested_packed(&f4)?;
 
-    for p in [&f1, &f2, &f3, &f4] {
+    write_timeline(&f5)?;
+    write_classes(&f6, 160, 10, SwfCompression::Lzma)?;
+    write_binary_stress(&f7)?;
+    write_layers(&f8, &fs::read(&f4)?, &fs::read(&f5)?, &fs::read(&f6)?)?;
+
+    // Independent output expectations. `binary` pairs the tag index and
+    // character ID; `abc` gives the tag index and methods per class.
+    let mut inventory = serde_json::Map::new();
+    for (p, expected) in [
+        (
+            &f1,
+            json!({"tags":8, "assets":3, "scripts":1, "units":1, "timeline":true}),
+        ),
+        (
+            &f2,
+            json!({"tags":6, "assets":1, "scripts":1, "units":24, "abc":[3,4]}),
+        ),
+        (
+            &f3,
+            json!({"tags":257, "assets":252, "scripts":1, "units":10, "abc":[254,4], "binary":[242,241]}),
+        ),
+        (
+            &f4,
+            json!({"tags":6, "assets":2, "scripts":1, "units":2, "abc":[3,2], "binary":[2,2], "movies":1, "occurrences":1}),
+        ),
+        (
+            &f5,
+            json!({"tags":257, "assets":0, "scripts":128, "units":128, "timeline":true}),
+        ),
+        (
+            &f6,
+            json!({"tags":6, "assets":1, "scripts":1, "units":160, "abc":[3,10]}),
+        ),
+        (
+            &f7,
+            json!({"tags":17, "assets":14, "scripts":0, "units":0, "binary":[1,1]}),
+        ),
+        (
+            &f8,
+            json!({"tags":6, "assets":3, "scripts":0, "units":0, "binary":[1,1], "movies":4, "occurrences":6}),
+        ),
+    ] {
         let meta = fs::metadata(p)?;
-        println!(
-            "Generated {:<42} {:>10} bytes",
-            p.display(),
-            meta.len()
+        println!("Generated {:<42} {:>10} bytes", p.display(), meta.len());
+        inventory.insert(
+            p.file_name()
+                .ok_or("missing filename")?
+                .to_string_lossy()
+                .into_owned(),
+            expected,
         );
     }
+    fs::write(
+        out_dir.join("inventory.json"),
+        serde_json::to_vec_pretty(&inventory)?,
+    )?;
 
     Ok(())
 }
@@ -81,9 +134,11 @@ fn make_rect_shape(id: u16, x: f64, y: f64, w: f64, h: f64, color: Color) -> Box
         flags: ShapeFlag::empty(),
         styles: ShapeStyles {
             fill_styles: vec![FillStyle::Color(color)],
-            line_styles: vec![LineStyle::new()
-                .with_width(Twips::from_pixels(2.0))
-                .with_color(Color::BLACK)],
+            line_styles: vec![
+                LineStyle::new()
+                    .with_width(Twips::from_pixels(2.0))
+                    .with_color(Color::BLACK),
+            ],
         },
         shape: vec![
             ShapeRecord::StyleChange(Box::new(StyleChangeData {
@@ -204,11 +259,7 @@ fn build_valid_abc(num_classes: usize, methods_per_class: usize) -> Vec<u8> {
     // 3: "bench"
     // 4..4+num_classes: "BenchClass0" ..
     // next methods_per_class: "compute0" ..
-    let mut strings: Vec<String> = vec![
-        String::new(),
-        "Object".to_string(),
-        "bench".to_string(),
-    ];
+    let mut strings: Vec<String> = vec![String::new(), "Object".to_string(), "bench".to_string()];
     let class_str_start = strings.len() + 1; // 1-based ABC index
     for c in 0..num_classes {
         strings.push(format!("BenchClass{c}"));
@@ -267,10 +318,10 @@ fn build_valid_abc(num_classes: usize, methods_per_class: usize) -> Vec<u8> {
     //   base + 0: iinit
     //   base + 1: cinit
     //   base + 2 + m: compute{m}
-    // Last method: script_init
+    // Then one script initializer per class.
     let per_class_methods = methods_per_class + 2;
     let script_init_idx = num_classes * per_class_methods;
-    let total_methods = script_init_idx + 1;
+    let total_methods = script_init_idx + num_classes;
 
     write_u30(&mut abc, total_methods as u32);
     for c in 0..num_classes {
@@ -292,11 +343,9 @@ fn build_valid_abc(num_classes: usize, methods_per_class: usize) -> Vec<u8> {
             abc.push(0);
         }
     }
-    // script_init
-    write_u30(&mut abc, 0);
-    write_u30(&mut abc, 0);
-    write_u30(&mut abc, 0);
-    abc.push(0);
+    for _ in 0..num_classes {
+        abc.extend([0; 4]);
+    }
 
     // Metadata: 0
     write_u30(&mut abc, 0);
@@ -327,14 +376,13 @@ fn build_valid_abc(num_classes: usize, methods_per_class: usize) -> Vec<u8> {
         write_u30(&mut abc, 0); // traits
     }
 
-    // Scripts: 1 script declaring all classes
-    write_u30(&mut abc, 1);
-    write_u30(&mut abc, script_init_idx as u32);
     write_u30(&mut abc, num_classes as u32);
     for c in 0..num_classes {
+        write_u30(&mut abc, (script_init_idx + c) as u32);
+        write_u30(&mut abc, 1);
         write_u30(&mut abc, (class_mn_start + c) as u32);
         abc.push(0x04); // Trait_Class
-        write_u30(&mut abc, (c + 1) as u32); // slot_id
+        write_u30(&mut abc, 1); // slot_id
         write_u30(&mut abc, c as u32); // classi
     }
 
@@ -344,11 +392,11 @@ fn build_valid_abc(num_classes: usize, methods_per_class: usize) -> Vec<u8> {
         let base = c * per_class_methods;
         // iinit: getlocal_0, pushscope, getlocal_0, constructsuper 0, returnvoid
         let iinit_code = [0xD0, 0x30, 0xD0, 0x49, 0x00, 0x47];
-        write_method_body(&mut abc, base, 2, 1, 1, 2, &iinit_code);
+        write_method_body(&mut abc, base, 2, 1, 3, 4, &iinit_code);
 
         // cinit: getlocal_0, pushscope, returnvoid
         let cinit_code = [0xD0, 0x30, 0x47];
-        write_method_body(&mut abc, base + 1, 1, 1, 1, 2, &cinit_code);
+        write_method_body(&mut abc, base + 1, 1, 1, 2, 3, &cinit_code);
 
         // compute{m}: getlocal_0, pushscope, pushbyte (m+1), pushint 1, add, pushint 2, multiply, returnvalue
         for m in 0..methods_per_class {
@@ -365,13 +413,19 @@ fn build_valid_abc(num_classes: usize, methods_per_class: usize) -> Vec<u8> {
                 0xA2,
                 0x48,
             ];
-            write_method_body(&mut abc, base + 2 + m, 4, 2, 1, 2, &code);
+            write_method_body(&mut abc, base + 2 + m, 4, 2, 3, 4, &code);
         }
     }
 
-    // script_init: getlocal_0, pushscope, returnvoid
-    let script_code = [0xD0, 0x30, 0x47];
-    write_method_body(&mut abc, script_init_idx, 2, 1, 1, 2, &script_code);
+    for c in 0..num_classes {
+        // Install the class on the global object, with Object as its base.
+        let mut code = vec![0xd0, 0x30, 0x65, 0, 0x60, 1, 0x30, 0x60, 1, 0x58];
+        write_u30(&mut code, c as u32);
+        code.extend([0x1d, 0x68]);
+        write_u30(&mut code, (class_mn_start + c) as u32);
+        code.push(0x47);
+        write_method_body(&mut abc, script_init_idx + c, 2, 1, 0, 2, &code);
+    }
 
     abc
 }
@@ -396,8 +450,15 @@ fn write_method_body(
     write_u30(abc, 0); // trait_count
 }
 
+fn end_timeline(actions: &mut Vec<u8>) {
+    // A trace sentinel lets the test player stop at the end of one pass.
+    actions.pop();
+    actions.extend(b"\x96\x0b\x00\x00rffd:done\x00\x26\x07\x00");
+}
+
 fn write_small_avm1(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let actions = make_avm1_script();
+    let mut actions = make_avm1_script();
+    end_timeline(&mut actions);
     let s1 = make_rect_shape(1, 20.0, 20.0, 120.0, 80.0, Color::from_rgb(0xE04030, 255));
     let s2 = make_rect_shape(2, 180.0, 40.0, 150.0, 100.0, Color::from_rgb(0x3080E0, 255));
     let s3 = make_rect_shape(3, 360.0, 60.0, 90.0, 90.0, Color::from_rgb(0x40C060, 255));
@@ -417,8 +478,13 @@ fn write_small_avm1(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn write_medium_avm2(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let abc = build_valid_abc(24, 4);
+fn write_classes(
+    path: &PathBuf,
+    classes: usize,
+    methods: usize,
+    compression: SwfCompression,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let abc = build_valid_abc(classes, methods);
     let s1 = make_rect_shape(1, 10.0, 10.0, 200.0, 150.0, Color::from_rgb(0x2060A0, 255));
     let tags = vec![
         Tag::FileAttributes(FileAttributes::IS_ACTION_SCRIPT_3),
@@ -429,13 +495,9 @@ fn write_medium_avm2(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             name: SwfStr::from_utf8_str("bench/Main"),
             data: &abc,
         }),
-        Tag::SymbolClass(vec![SymbolClassLink {
-            id: 0,
-            class_name: SwfStr::from_utf8_str("bench.BenchClass0"),
-        }]),
         Tag::ShowFrame,
     ];
-    let header = default_header(10, SwfCompression::Zlib);
+    let header = default_header(14, compression);
     let mut file = File::create(path)?;
     swf::write::write_swf(&header, &tags, &mut file)?;
     Ok(())
@@ -494,10 +556,7 @@ fn write_large_multi_asset(path: &PathBuf) -> Result<(), Box<dyn std::error::Err
     for i in 0..200u16 {
         let x = f64::from((i % 20) * 35);
         let y = f64::from((i / 20) * 45);
-        let color = Color::from_rgb(
-            (u32::from(i) * 0x01070D) & 0x00FF_FFFF,
-            255,
-        );
+        let color = Color::from_rgb((u32::from(i) * 0x01070D) & 0x00FF_FFFF, 255);
         tags.push(Tag::DefineShape(make_rect_shape(
             next_id, x, y, 30.0, 30.0, color,
         )));
@@ -586,5 +645,75 @@ fn write_nested_packed(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>>
     let outer_header = default_header(10, SwfCompression::None);
     let mut file = File::create(path)?;
     swf::write::write_swf(&outer_header, &outer_tags, &mut file)?;
+    Ok(())
+}
+
+fn write_timeline(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let mut header = default_header(7, SwfCompression::Zlib);
+    header.num_frames = 128;
+    let frames: Vec<_> = (0..header.num_frames)
+        .map(|frame| {
+            // Push a frame number, multiply by two, and trace the result.
+            let mut actions = vec![0x96, 10, 0, 7];
+            actions.extend(i32::from(frame).to_le_bytes());
+            actions.extend([7, 2, 0, 0, 0, 0x0c, 0x26, 0]);
+            if frame + 1 == header.num_frames {
+                end_timeline(&mut actions);
+            }
+            actions
+        })
+        .collect();
+    let tags: Vec<_> = frames
+        .iter()
+        .flat_map(|frame| [Tag::DoAction(frame), Tag::ShowFrame])
+        .collect();
+    swf::write::write_swf(&header, &tags, File::create(path)?)?;
+    Ok(())
+}
+
+fn write_binary_stress(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let header = default_header(10, SwfCompression::None);
+    let mut tags = vec![Tag::FileAttributes(FileAttributes::empty())];
+    let blocks: Vec<_> = (0..14u8).map(|n| vec![0xa0 + n; 8 << 20]).collect();
+    for (index, data) in blocks.iter().enumerate() {
+        tags.push(Tag::DefineBinaryData(DefineBinaryData {
+            id: index as u16 + 1,
+            data,
+        }));
+    }
+    tags.push(Tag::ShowFrame);
+    swf::write::write_swf(&header, &tags, File::create(path)?)?;
+    Ok(())
+}
+
+fn write_layers(
+    path: &PathBuf,
+    parent: &[u8],
+    timeline: &[u8],
+    classes: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+    zlib.write_all(parent)?;
+    let zlib = zlib.finish()?;
+    let mut gzip = Vec::new();
+    for part in timeline.chunks(timeline.len().div_ceil(3)) {
+        let mut member = GzEncoder::new(&mut gzip, Compression::default());
+        member.write_all(part)?;
+        member.finish()?;
+    }
+    gzip.extend(classes);
+    let raw = [b"movie:".as_slice(), timeline, classes].concat();
+    let tags = [
+        Tag::FileAttributes(FileAttributes::empty()),
+        Tag::DefineBinaryData(DefineBinaryData { id: 1, data: &zlib }),
+        Tag::DefineBinaryData(DefineBinaryData { id: 2, data: &gzip }),
+        Tag::DefineBinaryData(DefineBinaryData { id: 3, data: &raw }),
+        Tag::ShowFrame,
+    ];
+    swf::write::write_swf(
+        &default_header(14, SwfCompression::Zlib),
+        &tags,
+        File::create(path)?,
+    )?;
     Ok(())
 }

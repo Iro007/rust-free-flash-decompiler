@@ -12,6 +12,42 @@ fn unsupported(reason: &str) -> DecompileError {
     DecompileError::Unsupported(reason.into())
 }
 
+fn loop_update(vm: Vm, lines: &[String]) -> Option<String> {
+    fn assignment(line: &str) -> Option<(&str, &str)> {
+        let (lhs, rhs) = line.strip_suffix(';')?.split_once(" = ")?;
+        (crate::identifier(lhs) == lhs).then_some((lhs, rhs))
+    }
+    let (variable, value) = match lines {
+        [line] => assignment(line)?,
+        // AVM1 StoreRegister can leave the updated counter in a register
+        // as well as the named variable. Preserve both writes on continue.
+        [store, copy] if vm == Vm::Avm1 => {
+            let (temp, value) = assignment(store)?;
+            let (name, source) = assignment(copy)?;
+            if temp != source {
+                return None;
+            }
+            (name, value)
+        }
+        _ => return None,
+    };
+    for op in ['+', '-'] {
+        if value == format!("{variable} {op} 1")
+            || value == format!("int({variable} {op} 1)")
+            || value == format!("Number({variable}) {op} 1")
+        {
+            return Some(
+                lines
+                    .iter()
+                    .map(|s| s.trim_end_matches(';'))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+    }
+    None
+}
+
 pub(crate) fn recover(
     ir: &MethodIr,
     dom: &Dominance,
@@ -445,19 +481,10 @@ impl Writer<'_> {
                             && tails.next().is_none()
                             && tail != body
                             && !self.plan.moves.contains_key(&(tail, id))
-                            && let [statement] = &self.plan.code[tail.0].lines[..]
-                            && let Some(expr) = statement.strip_suffix(';')
-                            && let Some((lhs, rhs)) = expr.split_once(" = ")
-                            && crate::identifier(lhs) == lhs
-                            && [
-                                format!("int({lhs} + 1)"),
-                                format!("int({lhs} - 1)"),
-                                format!("{lhs} + 1"),
-                                format!("{lhs} - 1"),
-                            ]
-                            .contains(&rhs.to_owned())
+                            && let Some(expr) =
+                                loop_update(self.plan.vm, &self.plan.code[tail.0].lines)
                         {
-                            update = Some(expr.to_owned());
+                            update = Some(expr);
                             latch = tail;
                             self.visited.insert(latch);
                         }

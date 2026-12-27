@@ -170,7 +170,7 @@ pub(crate) fn binary(op: B, left: &Atom, right: &Atom) -> Atom {
     atom
 }
 
-fn unary(op: U, arg: &Atom, input: &Type) -> Atom {
+fn unary(vm: Vm, op: U, arg: &Atom, input: &Type) -> Atom {
     match op {
         U::Not => {
             let mut result =
@@ -195,6 +195,7 @@ fn unary(op: U, arg: &Atom, input: &Type) -> Atom {
                 Type::Int | Type::Uint => arg.in_context(13),
                 _ if integer => format!("int({})", arg.text),
                 Type::Number => arg.in_context(13),
+                _ if vm == Vm::Avm1 => format!("Number({})", arg.text),
                 _ => format!("+{}", arg.in_context(PREFIX + 1)),
             };
             let text = format!("{operand} {token} 1");
@@ -364,7 +365,7 @@ impl Bindings {
             O::Copy | O::Store(_) | O::Discard => get(0)?.clone(),
             O::Kill(_) => Atom::new("undefined"),
             O::Name(name) => Atom::new(name),
-            O::Unary(op) => unary(*op, get(0)?, input),
+            O::Unary(op) => unary(vm, *op, get(0)?, input),
             O::Binary(op) => binary(*op, get(0)?, get(1)?),
             O::Cast(kind, ty) => {
                 let arg = get(0)?;
