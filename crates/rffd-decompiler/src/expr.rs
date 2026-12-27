@@ -193,7 +193,7 @@ fn unary(op: U, arg: &Atom, input: &Type) -> Atom {
                 Type::Int | Type::Uint => arg.in_context(13),
                 _ if integer => format!("int({})", arg.text),
                 Type::Number => arg.in_context(13),
-                _ => format!("Number({})", arg.text),
+                _ => format!("+{}", arg.in_context(PREFIX + 1)),
             };
             let text = format!("{operand} {token} 1");
             if integer {

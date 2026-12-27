@@ -42,15 +42,29 @@ fn joins_loops_and_switches_use_structured_syntax() -> Result<()> {
 
 #[test]
 fn increment_converts_dynamic_strings_before_adding() -> Result<()> {
-    assert_eq!(
-        source(&[0x2c, 3, 0x91, 0x48])?,
-        "return Number(\"n\") + 1;\n"
-    );
+    assert_eq!(source(&[0x2c, 3, 0x91, 0x48])?, "return +\"n\" + 1;\n");
     assert_eq!(
         source(&[0x2c, 3, 0xc0, 0x48])?,
         "return int(int(\"n\") + 1);\n"
     );
     assert_eq!(source(&[0xd1, 0x91, 0x48])?, "return n + 1;\n");
+    let mut ir = lift(&[0xd1, 0x91, 0x48])?;
+    for i in &mut ir.cfg.blocks[0].instructions {
+        if let rffd_decompiler::IrInstruction::Local {
+            register: 1,
+            ty,
+            name,
+            ..
+        } = i
+        {
+            *name = "Number".into();
+            *ty = rffd_decompiler::Type::Any;
+        }
+    }
+    assert_eq!(
+        ActionScript::default().decompile(&ir)?.source,
+        "return +Number + 1;\n"
+    );
     Ok(())
 }
 
