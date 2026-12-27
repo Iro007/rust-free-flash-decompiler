@@ -143,6 +143,43 @@ fn avm1_uses_end_relative_offsets_and_propagates_constant_pool_values() -> Resul
 }
 
 #[test]
+fn normal_entry_to_catch_preserves_the_ordinary_operand_stack() -> Result<()> {
+    for (code, target, mixed) in [
+        (&[0xd1, 0x10, 0, 0, 0, 0x48][..], 5, false),
+        (&[0xd0, 0x66, 5, 0x10, 0, 0, 0, 0x48][..], 7, true),
+    ] {
+        let raw = abc(
+            code,
+            &[Exception {
+                from: 0,
+                to: target,
+                target,
+                ty: 6,
+                name: 7,
+            }],
+        );
+        let ir = lift_avm2(&Abc::parse(&raw)?, 0, &mut Budget::default())?;
+        let returned = ir
+            .instructions()
+            .find_map(|i| match i {
+                I::Return { value } => *value,
+                _ => None,
+            })
+            .ok_or_else(|| DecompileError::Invalid("missing return value".into()))?;
+        if mixed {
+            assert!(ir.instructions().any(|i| matches!(i, I::Phi {
+                dest, location: Location::Stack(0), incoming, ..
+            } if *dest == returned && incoming.len() == 2 && incoming[0].1 != incoming[1].1)));
+        } else {
+            assert!(ir.instructions().any(|i| matches!(i, I::Local {
+                register: 1, dest, ..
+            } if *dest == returned)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn catch_cannot_observe_a_future_register_write() -> Result<()> {
     for (code, end) in [
         (&[0xd0, 0x66, 5, 0xd5, 0x47, 0x29, 0xd1, 0x48][..], 4),

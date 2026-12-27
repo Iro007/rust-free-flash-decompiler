@@ -126,7 +126,7 @@ pub fn lift_body(
         regions.push(Region {
             from: exc.from,
             to: exc.to,
-            handler: layout.offsets[&exc.target],
+            handler: layout.handler_entries[&exc.target],
             name,
             ty,
             catch_all: exc.ty == 0 && exc.name == 0,

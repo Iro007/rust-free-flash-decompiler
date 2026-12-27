@@ -87,7 +87,7 @@ fn address(base: usize, delta: i32) -> Result<usize> {
 pub(crate) struct Layout {
     pub cfg: ControlFlowGraph,
     pub ranges: Vec<Range<usize>>,
-    pub offsets: BTreeMap<usize, BlockId>,
+    pub handler_entries: BTreeMap<usize, BlockId>,
 }
 
 impl Layout {
@@ -155,7 +155,56 @@ impl Layout {
                     .retain(|(_, k)| *k != EdgeKind::ExceptionHandler);
             }
         }
+        if !exceptions.is_empty() {
+            layout.split_shared_handlers(exceptions, budget)?;
+        }
         Ok(layout)
+    }
+
+    // Only the exceptional path resets the stack and pushes the caught value.
+    // Let a shared target merge this path with regular jumps like any other join.
+    fn split_shared_handlers(
+        &mut self,
+        exceptions: &[Exception],
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let mut normal = vec![false; self.cfg.blocks.len()];
+        normal[self.cfg.entry.0] = true;
+        for block in &self.cfg.blocks {
+            for (to, _) in block.normal_edges() {
+                normal[to.0] = true;
+            }
+        }
+        let mut split = BTreeMap::new();
+        for exc in exceptions {
+            let target = self.handler_entries[&exc.target];
+            if !normal.get(target.0).copied().unwrap_or_default() {
+                continue;
+            }
+            if self.cfg.blocks.len() >= budget.limits().blocks {
+                return Err(DecompileError::Limit("exception entries"));
+            }
+            let id = BlockId(self.cfg.blocks.len());
+            self.cfg.blocks.push(BasicBlock {
+                id,
+                start_offset: exc.target,
+                instructions: vec![],
+                successors: vec![(target, EdgeKind::Fallthrough)],
+            });
+            self.ranges.push(0..0);
+            self.handler_entries.insert(exc.target, id);
+            split.insert(target, id);
+        }
+        for block in &mut self.cfg.blocks {
+            for (target, kind) in &mut block.successors {
+                if *kind == EdgeKind::ExceptionHandler
+                    && let Some(&entry) = split.get(target)
+                {
+                    *target = entry;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn avm1(block: &ActionBlock<'_>, budget: &mut Budget) -> Result<Self> {
@@ -334,7 +383,7 @@ impl Layout {
                 blocks,
             },
             ranges,
-            offsets,
+            handler_entries: offsets,
         })
     }
 }
