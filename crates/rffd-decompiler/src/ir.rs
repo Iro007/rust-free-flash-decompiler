@@ -218,6 +218,8 @@ impl Binary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cast {
+    /// SWF 4–6 use numeric conversion for strings in boolean contexts.
+    Avm1Condition,
     Convert,
     Coerce,
     As,

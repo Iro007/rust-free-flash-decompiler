@@ -371,6 +371,7 @@ impl Bindings {
                 } else {
                     let target = Atom::new(ty.name());
                     match kind {
+                        Cast::Avm1Condition => arg.clone(),
                         Cast::As => binary(B::As, arg, &target),
                         Cast::Is => binary(B::Is, arg, &target),
                         Cast::Coerce if arg.text == "null" && !ty.numeric() => arg.clone(),

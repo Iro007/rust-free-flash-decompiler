@@ -210,6 +210,18 @@ fn intrinsic(f: &mut Frame<'_>, name: &str, argc: usize, ty: Type) -> Result<()>
     }
 }
 
+fn condition(f: &mut Frame<'_>, version: u8, value: crate::SsaValue) -> Result<crate::SsaValue> {
+    if version < 7 {
+        f.def(
+            O::Cast(Cast::Avm1Condition, Type::Boolean),
+            vec![value],
+            Type::Boolean,
+        )
+    } else {
+        Ok(value)
+    }
+}
+
 fn translate(
     f: &mut Frame<'_>,
     op: &ActionOp<'_>,
@@ -340,8 +352,9 @@ fn translate(
             }
         }
         A::If(_) => {
-            let condition = f.pop()?;
-            f.branch(condition, edges);
+            let value = f.pop()?;
+            let test = condition(f, version, value)?;
+            f.branch(test, edges);
         }
         A::WaitForFrame(_) | A::WaitForFrame2(_) => {
             if let A::WaitForFrame(w) = action {
@@ -485,11 +498,14 @@ fn translate(
             f.value(O::Cast(Cast::Convert, ty.clone()), vec![value], ty)?;
         }
         A::Increment | A::Decrement | A::Not | A::TypeOf => {
-            let v = f.pop()?;
+            let mut v = f.pop()?;
             let (unary, ty) = match action {
                 A::Increment => (U::Increment, Type::Number),
                 A::Decrement => (U::Decrement, Type::Number),
-                A::Not => (U::Not, Type::Boolean),
+                A::Not => {
+                    v = condition(f, version, v)?;
+                    (U::Not, Type::Boolean)
+                }
                 _ => (U::TypeOf, Type::String),
             };
             f.value(O::Unary(unary), vec![v], ty)?;
@@ -537,6 +553,11 @@ fn translate(
                 _ => return Err(invalid("unknown binary action")),
             };
             let mut args = f.args(2)?;
+            if matches!(action, A::And | A::Or) {
+                for value in &mut args {
+                    *value = condition(f, version, *value)?;
+                }
+            }
             if matches!(action, A::CastOp) {
                 args.reverse();
             }

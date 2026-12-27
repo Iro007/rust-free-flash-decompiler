@@ -121,6 +121,17 @@ fn evaluate(expr: &Expr, values: &Values, budget: &mut Budget) -> Result<Option<
             }
             value(a).zip(value(b)).and_then(|(a, b)| binary(*op, a, b))
         }
+        (O::Cast(Cast::Avm1Condition, Type::Boolean), [a]) => value(a).and_then(|arg| {
+            match arg {
+                L::String(s) if s.is_empty() || s == "0" => Some(L::Bool(false)),
+                L::String(s) if !s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit()) => {
+                    s.parse::<u32>().ok().map(|v| L::Bool(v != 0))
+                }
+                // Other spellings depend on the version's number parser.
+                L::String(_) => None,
+                _ => Some(L::Bool(arg.truthy())),
+            }
+        }),
         (O::Cast(Cast::Convert | Cast::Coerce, ty), [a]) => value(a).and_then(|arg| match ty {
             Type::Int => integer(arg).map(L::Int),
             Type::Uint => integer(arg).map(|n| L::Uint(n as u32)),

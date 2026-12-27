@@ -191,6 +191,36 @@ fn avm1_string_folding_preserves_trace() -> Result {
     Ok(())
 }
 
+fn simplify_actions(
+    bytes: &[u8],
+    version: u8,
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    let blocks = action_blocks(bytes, version, "frame");
+    let mut ir = lift_avm1(&blocks, 0, version, &mut Budget::default())?;
+    DeobfPipeline::default().run(&mut ir)?;
+    Ok(ActionScript { vm: Vm::Avm1 }.decompile(&ir)?.source)
+}
+
+#[test]
+fn string_zero_is_false_before_swf_seven() -> Result {
+    let actions = [
+        0x96, 3, 0, 0, b'0', 0, 0x9d, 2, 0, 7, 0, 0x96, 3, 0, 0, b'F', 0, 0x26, 0x96, 3, 0, 0,
+        b'T', 0, 0x26, 0,
+    ];
+    for version in [4, 6, 7] {
+        let text = simplify_actions(&actions, version)?;
+        assert_eq!(
+            text.contains("trace(\"F\");"),
+            version < 7,
+            "{version}: {text}"
+        );
+        assert!(text.contains("trace(\"T\");"));
+        let negated = simplify_actions(&[0x96, 3, 0, 0, b'0', 0, 0x12, 0x26, 0], version)?;
+        assert_eq!(negated, format!("trace({});\n", version < 7));
+    }
+    Ok(())
+}
+
 #[test]
 fn invalid_or_oversized_methods_fail_without_indexing_bad_values() {
     let mut ir = state_machine();
