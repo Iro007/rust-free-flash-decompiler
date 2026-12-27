@@ -439,23 +439,42 @@ impl SwfEditor {
         Ok(())
     }
 
-    fn segments(&self) -> impl Iterator<Item = &[u8]> {
+    fn attributes_on_upgrade(&self, version: u8) -> Result<Vec<u8>> {
+        if version < 8 || version == self.source.header().version {
+            return Ok(Vec::new());
+        }
+        let mut flags = 0u32;
+        for tag in self.source.tags() {
+            match tag.code {
+                69 if tag.index == 0 && tag.data_len == 4 => return Ok(Vec::new()),
+                69 => return Err(invalid("invalid or misplaced FileAttributes")),
+                72 | 82 if version >= 9 => flags |= 0x08,
+                77 => flags |= 0x10,
+                _ => {}
+            }
+        }
+        Ok(record(69, &flags.to_le_bytes(), false))
+    }
+
+    fn segments<'a>(&'a self, attributes: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
         let body = self.source.body();
-        let mut pos = 0;
-        self.patches
-            .iter()
-            .map(Some)
-            .chain([None])
-            .flat_map(move |patch| match patch {
-                Some((&i, data)) => {
-                    let tag = &self.source.tags()[i];
-                    let before = &body[pos..tag.header_offset];
-                    pos = tag.data_offset + tag.data_len;
-                    [before, data.as_ref()]
-                }
-                None => [&body[pos..], &[]],
-            })
-            .filter(|s| !s.is_empty())
+        let mut pos = self.source.tags_start_offset();
+        let prefix = [&body[..pos], attributes];
+        let records =
+            self.patches
+                .iter()
+                .map(Some)
+                .chain([None])
+                .flat_map(move |patch| match patch {
+                    Some((&i, data)) => {
+                        let tag = &self.source.tags()[i];
+                        let before = &body[pos..tag.header_offset];
+                        pos = tag.data_offset + tag.data_len;
+                        [before, data.as_ref()]
+                    }
+                    None => [&body[pos..], &[]],
+                });
+        prefix.into_iter().chain(records).filter(|s| !s.is_empty())
     }
 
     fn encode(
@@ -463,19 +482,20 @@ impl SwfEditor {
         out: &mut (impl Write + Seek),
         compression: CompressionKind,
         version: u8,
+        attributes: &[u8],
     ) -> Result<()> {
         out.write_all(compression.as_magic().as_bytes())?;
         out.write_all(&[version])?;
-        out.write_all(&((self.body_len + 8) as u32).to_le_bytes())?;
+        out.write_all(&((self.body_len + attributes.len() + 8) as u32).to_le_bytes())?;
         match compression {
             CompressionKind::None => {
-                for bytes in self.segments() {
+                for bytes in self.segments(attributes) {
                     out.write_all(bytes)?;
                 }
             }
             CompressionKind::Zlib => {
                 let mut stream = ZlibEncoder::new(&mut *out, Compression::default());
-                for bytes in self.segments() {
+                for bytes in self.segments(attributes) {
                     stream.write_all(bytes)?;
                 }
                 stream.finish()?;
@@ -484,7 +504,7 @@ impl SwfEditor {
                 out.write_all(&[0; 4])?;
                 let mut reader = BufReader::new(Segments {
                     current: &[],
-                    rest: self.segments(),
+                    rest: self.segments(attributes),
                 });
                 let options = lzma_rs::compress::Options {
                     unpacked_size: lzma_rs::compress::UnpackedSize::SkipWritingToHeader,
@@ -512,7 +532,8 @@ impl SwfEditor {
         version: u8,
     ) -> Result<()> {
         self.source.validate_complete()?;
-        if self.body_len > DEFAULT_MAX_DECOMPRESSED_BYTES {
+        let attributes = self.attributes_on_upgrade(version)?;
+        if self.body_len + attributes.len() > DEFAULT_MAX_DECOMPRESSED_BYTES {
             return Err(RffdError::Limit("edited SWF size"));
         }
         let original = self.source.header();
@@ -537,19 +558,21 @@ impl SwfEditor {
             &mut BufWriter::new(temp.as_file_mut()),
             compression,
             version,
+            &attributes,
         )?;
         temp.as_file().sync_all()?;
         {
             let output = SwfIndex::open(temp.path())?;
             output.validate_complete()?;
             let mut remaining = output.body();
-            for bytes in self.segments() {
+            for bytes in self.segments(&attributes) {
                 remaining = remaining
                     .strip_prefix(bytes)
                     .ok_or_else(|| invalid("output byte mismatch"))?;
             }
             if !remaining.is_empty()
-                || output.tags().len() != self.source.tags().len()
+                || output.tags().len()
+                    != self.source.tags().len() + usize::from(!attributes.is_empty())
                 || output.header().compression != compression
                 || output.header().version != version
             {

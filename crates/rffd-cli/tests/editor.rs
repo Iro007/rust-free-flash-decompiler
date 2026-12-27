@@ -63,8 +63,9 @@ fn staged_replacements_are_all_or_nothing() -> Result<(), Box<dyn std::error::Er
     assert!(run(&edit)?.status.success());
     let saved = SwfEditor::new(SwfIndex::open(&out)?);
     assert_eq!(saved.movie().header().compression, CompressionKind::Lzma);
-    assert_eq!(saved.original_item(0)?.as_ref(), &[12; 130]);
-    assert_eq!(saved.original_item(1)?.as_ref(), &[6, 0]);
+    assert_eq!(saved.movie().tags()[0].code, 69);
+    assert_eq!(saved.original_item(1)?.as_ref(), &[12; 130]);
+    assert_eq!(saved.original_item(2)?.as_ref(), &[6, 0]);
     assert!(!run(&edit)?.status.success());
     assert_eq!(fs::read(source)?, original);
     Ok(())

@@ -110,6 +110,49 @@ fn build_test_swf(compression: SwfCompression) -> Vec<u8> {
 }
 
 #[test]
+fn upgrading_legacy_movies_inserts_file_attributes_before_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut movie = Vec::new();
+    swf::write::write_swf(
+        &Header {
+            version: 6,
+            compression: SwfCompression::None,
+            stage_size: Rectangle::default(),
+            frame_rate: Fixed8::from_f32(24.),
+            num_frames: 1,
+        },
+        &[Tag::DoAction(&[7, 0]), Tag::ShowFrame],
+        &mut movie,
+    )?;
+    let mut editor = SwfEditor::new(SwfIndex::from_bytes(&movie)?);
+    editor.replace(0, &[6, 0])?;
+    for (version, codec) in [
+        (7, CompressionKind::None),
+        (8, CompressionKind::Zlib),
+        (13, CompressionKind::Lzma),
+    ] {
+        let path = dir.path().join(format!("{version}.swf"));
+        editor.save_with_version(&path, codec, version)?;
+        let result = SwfIndex::open(path)?;
+        let offset = usize::from(version >= 8);
+        assert_eq!(result.tags().len(), editor.movie().tags().len() + offset);
+        if offset != 0 {
+            assert_eq!(
+                result.decode_tag(0)?,
+                Tag::FileAttributes(FileAttributes::empty())
+            );
+        }
+        assert_eq!(result.raw_tag_payload(offset), Some([6, 0].as_slice()));
+        assert_eq!(
+            result.raw_tag_record(offset + 1),
+            editor.movie().raw_tag_record(1)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn edit_preserves_original_records_and_refuses_to_overwrite()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
