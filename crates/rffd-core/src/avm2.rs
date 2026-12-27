@@ -699,20 +699,10 @@ fn disassemble_avm2_code(code: &[u8], cpool: &ConstantPool) -> (Vec<Instruction>
                 let argc = r.read_u30()?;
                 Ok(("constructprop", format!("{mn}, argc={argc}")))
             }
-            0x4B => {
-                let mn = cpool.multiname(r.read_u30()?);
-                let argc = r.read_u30()?;
-                Ok(("callsuperid", format!("{mn}, argc={argc}")))
-            }
             0x4C => {
                 let mn = cpool.multiname(r.read_u30()?);
                 let argc = r.read_u30()?;
                 Ok(("callproplex", format!("{mn}, argc={argc}")))
-            }
-            0x4D => {
-                let mn = cpool.multiname(r.read_u30()?);
-                let argc = r.read_u30()?;
-                Ok(("callinterface", format!("{mn}, argc={argc}")))
             }
             0x4E => {
                 let mn = cpool.multiname(r.read_u30()?);
