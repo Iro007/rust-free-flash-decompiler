@@ -2,7 +2,7 @@ use crate::avm2::{Instruction, MethodDisasm};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use swf::avm1::types::Action;
+use swf::avm1::types::{Action, CatchVar};
 
 /// Maximum nesting depth for recursive AVM1 blocks (`DefineFunction`, `With`, `Try`)
 /// to prevent stack or queue exhaustion on adversarial SWFs.
@@ -116,9 +116,10 @@ pub fn disassemble_avm1(bytes: &[u8], swf_version: u8, label: &str) -> Avm1Disas
                                 t.try_body,
                                 depth + 1,
                             ));
-                            if let Some((_, catch_bytes)) = &t.catch_body {
+                            if let Some((catch_var, catch_bytes)) = &t.catch_body {
+                                let target = format_catch_var(catch_var);
                                 queue.push_back((
-                                    format!("{name}::catch_{offset:04x}"),
+                                    format!("{name}::catch_{offset:04x}({target})"),
                                     catch_bytes,
                                     depth + 1,
                                 ));
@@ -234,15 +235,22 @@ fn format_avm1_action(action: &Action<'_>) -> (String, String) {
             )
         }
         Action::With(w) => ("With".to_string(), format!("[{} bytes]", w.actions.len())),
-        Action::Try(t) => (
-            "Try".to_string(),
-            format!(
-                "try=[{} bytes] catch={} finally={}",
-                t.try_body.len(),
-                t.catch_body.as_ref().map_or(0, |(_, b)| b.len()),
-                t.finally_body.map_or(0, <[u8]>::len)
-            ),
-        ),
+        Action::Try(t) => {
+            let catch_desc = match &t.catch_body {
+                Some((catch_var, body)) => {
+                    format!("{} [{} bytes]", format_catch_var(catch_var), body.len())
+                }
+                None => "none".to_string(),
+            };
+            (
+                "Try".to_string(),
+                format!(
+                    "try=[{} bytes] catch={catch_desc} finally={}",
+                    t.try_body.len(),
+                    t.finally_body.map_or(0, <[u8]>::len)
+                ),
+            )
+        }
         other => {
             let dbg = format!("{other:?}");
             match dbg.split_once(['(', '{', ' ']) {
@@ -250,5 +258,12 @@ fn format_avm1_action(action: &Action<'_>) -> (String, String) {
                 None => (dbg, String::new()),
             }
         }
+    }
+}
+
+fn format_catch_var(catch_var: &CatchVar<'_>) -> String {
+    match catch_var {
+        CatchVar::Var(name) => format!("var={:?}", name.to_str_lossy(swf::UTF_8)),
+        CatchVar::Register(reg) => format!("reg={reg}"),
     }
 }
