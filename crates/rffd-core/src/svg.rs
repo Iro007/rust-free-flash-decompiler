@@ -100,6 +100,9 @@ struct Drawing<'a> {
 
 impl Drawing<'_> {
     fn image(&mut self, id: u16) -> Result<Option<(u32, u32)>, RffdError> {
+        if id == u16::MAX {
+            return Ok(None);
+        }
         let Some(library) = self.library else {
             return Ok(None);
         };

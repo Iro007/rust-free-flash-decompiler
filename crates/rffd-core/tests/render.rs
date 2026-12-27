@@ -194,6 +194,24 @@ fn shared_edges_reassemble_with_gradient_and_winding() -> Result {
 }
 
 #[test]
+fn unassigned_bitmap_does_not_drop_other_fills() -> Result {
+    let swf = movie(&[])?;
+    let library = BitmapLibrary::new(&swf);
+    for is_repeating in [true, false] {
+        let shape = two_squares(FillStyle::Bitmap {
+            id: u16::MAX,
+            is_smoothed: false,
+            is_repeating,
+            matrix: Matrix::IDENTITY,
+        });
+        let pixels = render(&shape_to_svg_with_bitmaps(&shape, &library)?)?;
+        assert_eq!(pixels.pixel(5, 5).ok_or("solid fill")?.red(), 255);
+        assert_eq!(pixels.pixel(15, 5).ok_or("empty fill")?.alpha(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn tiled_and_clipped_bitmap_fills_have_different_bounds() -> Result {
     let mut bitmap = vec![4, 0, 5, 1, 0, 1, 0];
     bitmap.extend(compressed(&[255, 0, 0, 255])?);
