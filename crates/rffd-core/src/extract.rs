@@ -190,8 +190,10 @@ fn tag_matches_filter(code: u16, filter: AssetFilter) -> bool {
         10 | 48 | 75 | 88 | 91 => filter.fonts,
         // Binary: DefineBinaryData (87)
         87 => filter.binary,
-        // Scripts: DoAction (12), DoInitAction (59), DoAbc (72), DoAbc2 (82)
-        12 | 59 | 72 | 82 => filter.scripts,
+        // Scripts: DoAction (12), DoInitAction (59), DoAbc (72), DoAbc2 (82),
+        // plus containers carrying AVM1/clip/button scripts:
+        // PlaceObject2 (26), DefineButton2 (34), DefineSprite (39), PlaceObject3 (70)
+        12 | 26 | 34 | 39 | 59 | 70 | 72 | 82 => filter.scripts,
         _ => false,
     }
 }
@@ -345,6 +347,84 @@ fn extract_single_tag(
             let path = out_dir.join("scripts").join(format!("{label}.pcode"));
             fs::write(path, disasm.to_pcode_text())?;
             outcome.scripts += 1;
+        }
+        Tag::DefineButton2(btn) if filter.scripts => {
+            for (act_idx, act) in btn.actions.iter().enumerate() {
+                if act.action_data.is_empty() {
+                    continue;
+                }
+                let label = format!("button_{}_tag{tag_index}_action{act_idx}", btn.id);
+                let disasm = disassemble_avm1(act.action_data, swf_version, &label);
+                let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                fs::write(path, disasm.to_pcode_text())?;
+                outcome.scripts += 1;
+            }
+        }
+        Tag::PlaceObject(po) if filter.scripts => {
+            for (act_idx, act) in po
+                .clip_actions
+                .iter()
+                .flat_map(|ca| ca.records.iter())
+                .enumerate()
+            {
+                if act.action_data.is_empty() {
+                    continue;
+                }
+                let label = format!("clipaction_tag{tag_index}_depth{}_{act_idx}", po.depth);
+                let disasm = disassemble_avm1(act.action_data, swf_version, &label);
+                let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                fs::write(path, disasm.to_pcode_text())?;
+                outcome.scripts += 1;
+            }
+        }
+        Tag::DefineSprite(sprite) if filter.scripts => {
+            let mut frame = 1usize;
+            for (sub_idx, sub_tag) in sprite.tags.iter().enumerate() {
+                match sub_tag {
+                    Tag::ShowFrame => frame += 1,
+                    Tag::DoAction(actions) => {
+                        let label = format!(
+                            "sprite_{}_frame{frame}_tag{tag_index}_sub{sub_idx}",
+                            sprite.id
+                        );
+                        let disasm = disassemble_avm1(actions, swf_version, &label);
+                        let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                        fs::write(path, disasm.to_pcode_text())?;
+                        outcome.scripts += 1;
+                    }
+                    Tag::DoInitAction { id, action_data } => {
+                        let label = format!(
+                            "sprite_{}_init{id}_tag{tag_index}_sub{sub_idx}",
+                            sprite.id
+                        );
+                        let disasm = disassemble_avm1(action_data, swf_version, &label);
+                        let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                        fs::write(path, disasm.to_pcode_text())?;
+                        outcome.scripts += 1;
+                    }
+                    Tag::PlaceObject(po) => {
+                        for (act_idx, act) in po
+                            .clip_actions
+                            .iter()
+                            .flat_map(|ca| ca.records.iter())
+                            .enumerate()
+                        {
+                            if act.action_data.is_empty() {
+                                continue;
+                            }
+                            let label = format!(
+                                "sprite_{}_clip_tag{tag_index}_sub{sub_idx}_{act_idx}",
+                                sprite.id
+                            );
+                            let disasm = disassemble_avm1(act.action_data, swf_version, &label);
+                            let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                            fs::write(path, disasm.to_pcode_text())?;
+                            outcome.scripts += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         _ => {}
     }

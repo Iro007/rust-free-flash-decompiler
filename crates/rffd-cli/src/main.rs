@@ -257,7 +257,7 @@ fn cmd_disasm(
     let mut isolated_errors = 0usize;
 
     for entry in index.tags() {
-        let is_avm1 = matches!(entry.code, 12 | 59);
+        let is_avm1 = matches!(entry.code, 12 | 26 | 34 | 39 | 59 | 70);
         let is_avm2 = matches!(entry.code, 72 | 82);
         if !((include_avm1 && is_avm1) || (include_avm2 && is_avm2)) {
             continue;
@@ -275,14 +275,14 @@ fn cmd_disasm(
             }
         };
 
-        let (filename, text, errs) = match tag {
-            Tag::DoAbc(bytes) => {
+        let mut outputs: Vec<(String, String, usize)> = Vec::new();
+        match tag {
+            Tag::DoAbc(bytes) if include_avm2 => {
                 let label = format!("avm2_doabc_tag{}", entry.index);
                 let d = disassemble_abc(bytes, &label);
-                let e = d.error_count();
-                (format!("{label}.pcode"), d.to_pcode_text(), e)
+                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
             }
-            Tag::DoAbc2(abc) => {
+            Tag::DoAbc2(abc) if include_avm2 => {
                 let raw = abc.name.to_str_lossy(swf::UTF_8);
                 let clean: String = raw
                     .chars()
@@ -295,31 +295,111 @@ fn cmd_disasm(
                     format!("avm2_doabc2_tag{}_{clean}", entry.index)
                 };
                 let d = disassemble_abc(abc.data, &label);
-                let e = d.error_count();
-                (format!("{label}.pcode"), d.to_pcode_text(), e)
+                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
             }
-            Tag::DoAction(actions) => {
+            Tag::DoAction(actions) if include_avm1 => {
                 let label = format!("avm1_doaction_tag{}", entry.index);
                 let d = disassemble_avm1(actions, swf_version, &label);
-                let e = d.error_count();
-                (format!("{label}.pcode"), d.to_pcode_text(), e)
+                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
             }
-            Tag::DoInitAction { id, action_data } => {
+            Tag::DoInitAction { id, action_data } if include_avm1 => {
                 let label = format!("avm1_doinit_{id}_tag{}", entry.index);
                 let d = disassemble_avm1(action_data, swf_version, &label);
-                let e = d.error_count();
-                (format!("{label}.pcode"), d.to_pcode_text(), e)
+                outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
+            }
+            Tag::DefineButton2(btn) if include_avm1 => {
+                for (act_idx, act) in btn.actions.iter().enumerate() {
+                    if act.action_data.is_empty() {
+                        continue;
+                    }
+                    let label = format!("avm1_button_{}_tag{}_action{act_idx}", btn.id, entry.index);
+                    let d = disassemble_avm1(act.action_data, swf_version, &label);
+                    outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
+                }
+            }
+            Tag::PlaceObject(po) if include_avm1 => {
+                for (act_idx, act) in po
+                    .clip_actions
+                    .iter()
+                    .flat_map(|ca| ca.records.iter())
+                    .enumerate()
+                {
+                    if act.action_data.is_empty() {
+                        continue;
+                    }
+                    let label =
+                        format!("avm1_clip_tag{}_depth{}_{act_idx}", entry.index, po.depth);
+                    let d = disassemble_avm1(act.action_data, swf_version, &label);
+                    outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
+                }
+            }
+            Tag::DefineSprite(sprite) if include_avm1 => {
+                let mut frame = 1usize;
+                for (sub_idx, sub_tag) in sprite.tags.iter().enumerate() {
+                    match sub_tag {
+                        Tag::ShowFrame => frame += 1,
+                        Tag::DoAction(actions) => {
+                            let label = format!(
+                                "avm1_sprite_{}_frame{frame}_tag{}_sub{sub_idx}",
+                                sprite.id, entry.index
+                            );
+                            let d = disassemble_avm1(actions, swf_version, &label);
+                            outputs.push((
+                                format!("{label}.pcode"),
+                                d.to_pcode_text(),
+                                d.error_count(),
+                            ));
+                        }
+                        Tag::DoInitAction { id, action_data } => {
+                            let label = format!(
+                                "avm1_sprite_{}_init{id}_tag{}_sub{sub_idx}",
+                                sprite.id, entry.index
+                            );
+                            let d = disassemble_avm1(action_data, swf_version, &label);
+                            outputs.push((
+                                format!("{label}.pcode"),
+                                d.to_pcode_text(),
+                                d.error_count(),
+                            ));
+                        }
+                        Tag::PlaceObject(po) => {
+                            for (act_idx, act) in po
+                                .clip_actions
+                                .iter()
+                                .flat_map(|ca| ca.records.iter())
+                                .enumerate()
+                            {
+                                if act.action_data.is_empty() {
+                                    continue;
+                                }
+                                let label = format!(
+                                    "avm1_sprite_{}_clip_tag{}_sub{sub_idx}_{act_idx}",
+                                    sprite.id, entry.index
+                                );
+                                let d = disassemble_avm1(act.action_data, swf_version, &label);
+                                outputs.push((
+                                    format!("{label}.pcode"),
+                                    d.to_pcode_text(),
+                                    d.error_count(),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => continue,
-        };
+        }
 
-        script_count += 1;
-        isolated_errors += errs;
+        for (filename, text, errs) in outputs {
+            script_count += 1;
+            isolated_errors += errs;
 
-        if let Some(dir) = output {
-            fs::write(dir.join(&filename), text)?;
-        } else {
-            print!("{text}");
+            if let Some(dir) = output {
+                fs::write(dir.join(&filename), text)?;
+            } else {
+                print!("{text}");
+            }
         }
     }
 
