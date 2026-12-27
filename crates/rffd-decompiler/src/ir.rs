@@ -234,6 +234,13 @@ pub enum Property {
     Slot(u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lookup {
+    Property,
+    Strict,
+    Definition,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Const(Literal),
@@ -281,6 +288,11 @@ pub enum Operation {
     NewClass(usize),
     Activation,
     Scope,
+    Find {
+        mode: Lookup,
+        multiname: u32,
+        name: String,
+    },
     OuterScope(u32),
     PushWith,
     PopWith,

@@ -143,6 +143,35 @@ fn avm1_uses_end_relative_offsets_and_propagates_constant_pool_values() -> Resul
 }
 
 #[test]
+fn property_search_keeps_name_mode_and_runtime_operands() -> Result<()> {
+    use rffd_decompiler::Lookup;
+    let ir = lift(&[0x5d, 4, 0x5e, 8, 0x5f, 8, 0x64, 0x47])?;
+    let finds = ir
+        .instructions()
+        .filter_map(|i| match i {
+            I::Def { expr, .. } => Some(&expr.op),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(matches!(finds.as_slice(), [
+        Operation::Find {mode: Lookup::Strict, multiname: 4, name: a},
+        Operation::Find {mode: Lookup::Property, multiname: 8, name: b},
+        Operation::Find {mode: Lookup::Definition, multiname: 8, ..},
+        Operation::Scope,
+    ] if a == "trace" && b == "foo"));
+    let raw = abc(&[0x20, 0x24, 1, 0x5d, 11, 0x48], &[]);
+    let mut parsed = Abc::parse(&raw)?;
+    parsed.pool.names.push(rffd_core::abc::Multiname::Runtime {
+        name: None,
+        attribute: false,
+    });
+    let ir = lift_avm2(&parsed, 0, &mut Budget::default())?;
+    assert!(ir.instructions().any(|i| matches!(i, I::Def {expr, ..}
+        if matches!(expr.op, Operation::Find { multiname: 11, .. }) && expr.args.len() == 2)));
+    Ok(())
+}
+
+#[test]
 fn drag_bounds_keep_minimum_then_maximum_coordinates() -> Result<()> {
     let mut bytes = vec![0x96, 27, 0];
     for value in [10, 20, 30, 40] {

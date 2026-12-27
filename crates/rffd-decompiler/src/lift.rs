@@ -324,7 +324,22 @@ impl<'a> Context<'a> {
             C::GetGlobalScope => f.value(O::Scope, vec![], Type::Object)?,
             C::FindPropStrict | C::FindProperty | C::FindDef => {
                 let dynamic = f.args(pool.multiname(a)?.runtime_parts())?;
-                f.value(O::Scope, dynamic, Type::Object)?;
+                let mode = match code {
+                    C::FindPropStrict => crate::Lookup::Strict,
+                    C::FindDef => crate::Lookup::Definition,
+                    _ => crate::Lookup::Property,
+                };
+                let name = pool.name(a)?;
+                f.budget.text(name.len())?;
+                f.value(
+                    O::Find {
+                        mode,
+                        multiname: a,
+                        name,
+                    },
+                    dynamic,
+                    Type::Object,
+                )?;
             }
             C::GetLex => {
                 let ty = type_name(pool, a)?;
