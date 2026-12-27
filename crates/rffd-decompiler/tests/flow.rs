@@ -143,6 +143,34 @@ fn avm1_uses_end_relative_offsets_and_propagates_constant_pool_values() -> Resul
 }
 
 #[test]
+fn drag_bounds_keep_minimum_then_maximum_coordinates() -> Result<()> {
+    let mut bytes = vec![0x96, 27, 0];
+    for value in [10, 20, 30, 40] {
+        bytes.extend_from_slice(&[7, value, 0, 0, 0]);
+    }
+    bytes.extend_from_slice(&[5, 1, 5, 0, 0, b'x', 0, 0x27, 0]);
+    let ir = lift_avm1(
+        &action_blocks(&bytes, 8, "drag"),
+        0,
+        8,
+        &mut Budget::default(),
+    )?;
+    let constants: Vec<_> = ir
+        .instructions()
+        .filter_map(|ins| match ins {
+            I::Def { dest, expr, .. } if matches!(expr.op, Operation::Const(_)) => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    let Some(I::Effect { expr, .. }) = ir.instructions().last() else {
+        panic!("missing startDrag")
+    };
+    assert_eq!(expr.op, Operation::Intrinsic("startDrag".into()));
+    assert_eq!(expr.args[2..], constants[..4]);
+    Ok(())
+}
+
+#[test]
 fn invalid_targets_depth_and_stack_merges_fail_locally() -> Result<()> {
     for bytes in [
         &[0x10, 1, 0, 0, 0x24, 0, 0x48][..], // jump to operand

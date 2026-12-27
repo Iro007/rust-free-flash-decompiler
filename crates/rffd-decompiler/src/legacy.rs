@@ -397,8 +397,8 @@ fn translate(
             let lock = f.pop()?;
             let bounds = f.count()?;
             let mut args = vec![target, lock];
-            if bounds != 0 {
-                args.extend(f.args(4)?.into_iter().rev());
+            if bounds == 1 {
+                args.extend(f.args(4)?);
             }
             f.effect(O::Intrinsic("startDrag".into()), args);
         }
