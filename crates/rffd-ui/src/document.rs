@@ -86,6 +86,9 @@ impl Group {
         let index = term.strip_prefix('#').and_then(|i| i.parse().ok());
         let code = term.parse().ok();
         let names: [bool; 1024] = std::array::from_fn(|i| {
+            if let Some(exact) = term.strip_prefix('=') {
+                return tag_code_name(i as u16).eq_ignore_ascii_case(exact);
+            }
             term.is_empty()
                 || (code.is_none()
                     && index.is_none()
@@ -396,6 +399,9 @@ mod tests {
         assert_eq!(Group::Code.filter(&doc.editor, "action"), [1]);
         assert_eq!(Group::Data.filter(&doc.editor, "#0"), [0]);
         assert_eq!(Group::All.filter(&doc.editor, "12"), [1]);
+        assert_eq!(Group::All.filter(&doc.editor, "=DoAction"), [1]);
+        assert!(Group::All.filter(&doc.editor, "=Do").is_empty());
+        assert_eq!(Group::All.filter(&doc.editor, "Do"), [1]);
         let out = dir.path().join("all");
         fs::create_dir(&out)?;
         Action::Export.run(out.clone(), Some(doc.editor.clone()))?;

@@ -245,7 +245,7 @@ impl App {
         let Some(index) = self.inspector.tag else {
             if let Some(name) = overview(ui, doc) {
                 self.group = Group::All;
-                self.search = name.to_owned();
+                self.search = format!("={name}");
                 self.filter();
             }
             return;
