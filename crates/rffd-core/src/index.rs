@@ -450,7 +450,7 @@ pub(crate) fn inflate_exact(input: &[u8], expected: usize) -> Result<(Vec<u8>, u
             return Err(fail("output exceeds declared size".into()));
         }
         if size == out.len() && used == before && status != Status::StreamEnd {
-            return Err(RffdError::Truncated { offset: used });
+            return Err(fail("truncated stream".into()));
         }
         out.extend_from_slice(&scratch[..size - out.len()]);
         if status == Status::StreamEnd {

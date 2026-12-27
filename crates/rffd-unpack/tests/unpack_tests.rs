@@ -180,6 +180,36 @@ fn first_gzip_movie_has_priority_over_later_members() -> Result {
 }
 
 #[test]
+fn split_cws_is_charged_once_even_across_many_members() -> Result {
+    use flate2::{Compression, write::GzEncoder};
+    let inner = movie(SwfCompression::Zlib, &[&[0; 1024]])?;
+    let declared = u32::from_le_bytes(inner[4..8].try_into()?) as usize;
+    for chunk in [1, inner.len() / 2 + 1] {
+        let mut blob = Vec::new();
+        for part in inner.chunks(chunk) {
+            let mut gz = GzEncoder::new(&mut blob, Compression::default());
+            gz.write_all(part)?;
+            gz.finish()?;
+        }
+        let index = SwfIndex::from_bytes(&movie(SwfCompression::None, &[&blob])?)?;
+        let limits = UnpackLimits {
+            max_candidates: inner.len().div_ceil(chunk) + 1,
+            max_total_bytes: inner.len() + declared,
+            ..Default::default()
+        };
+        let report = visit_nested(&index, limits, |_, bytes| {
+            assert_eq!(bytes, inner);
+            Ok(())
+        })?;
+        assert_eq!(report.movies.len(), 1);
+        assert!(report.issues.is_empty());
+        assert_eq!(report.attempts, limits.max_candidates);
+        assert_eq!(report.charged_bytes, limits.max_total_bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn gzip_member_boundaries_preserve_partial_headers_and_movies() -> Result {
     use flate2::{Compression, write::GzEncoder};
     let sibling = movie(SwfCompression::None, &[])?;

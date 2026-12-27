@@ -1,6 +1,6 @@
 use crate::{UnpackError, blobs, signature};
 use flate2::{Decompress, FlushDecompress, Status, bufread::GzDecoder};
-use rffd_core::{CompressionKind, DEFAULT_MAX_DECOMPRESSED_BYTES, RffdError, SwfIndex};
+use rffd_core::{CompressionKind, DEFAULT_MAX_DECOMPRESSED_BYTES, SwfIndex};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -91,6 +91,23 @@ impl Container {
             return Err(io::Error::other("wrapper expansion limit"));
         }
         Ok(used)
+    }
+}
+
+// CWS has no encoded length field. Probe only new bytes between members so a
+// split stream costs one candidate, without repeatedly inflating its prefix.
+fn incomplete_cws(probe: &mut Decompress, input: &[u8], expected: usize) -> bool {
+    let mut scratch = [0; 8192];
+    loop {
+        let pos = probe.total_in() as usize;
+        let size = probe.total_out();
+        let result = probe.decompress(&input[pos..], &mut scratch, FlushDecompress::None);
+        if matches!(result, Ok(Status::StreamEnd) | Err(_)) || probe.total_out() > expected as u64 {
+            return false;
+        }
+        if pos == probe.total_in() as usize && size == probe.total_out() {
+            return true;
+        }
     }
 }
 
@@ -209,6 +226,7 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
             if container != Container::Raw {
                 let mut decoded = Vec::new();
                 let mut cursor = 0;
+                let mut probe = None;
                 origin.container = container;
                 while let Some(limit) = self.allowance() {
                     let prior = decoded.len();
@@ -231,12 +249,13 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                         break;
                     }
                     // Visit complete movies before another member spends their budget.
-                    cursor = self.scan(origin, &decoded, cursor, true)?;
+                    let decoder = probe.get_or_insert_with(|| Decompress::new(true));
+                    cursor = self.scan(origin, &decoded, cursor, Some(decoder))?;
                 }
-                self.scan(origin, &decoded, cursor, false)?;
+                self.scan(origin, &decoded, cursor, None)?;
                 origin.container = Container::Raw;
             }
-            self.scan(origin, data, raw_start, false)?;
+            self.scan(origin, data, raw_start, None)?;
         }
         Ok(())
     }
@@ -246,11 +265,11 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
         origin: Origin,
         data: &[u8],
         mut start: usize,
-        more: bool,
+        mut more: Option<&mut Decompress>,
     ) -> Result<usize, UnpackError> {
         while let Some((offset, kind)) = signature(data, start) {
             let input = &data[offset..];
-            if more && input.len() < 8 {
+            if more.is_some() && input.len() < 8 {
                 return Ok(offset);
             }
             let Some(limit) = self.allowance() else { break };
@@ -265,32 +284,37 @@ impl<F: FnMut(&Extraction, &[u8]) -> Result<(), UnpackError>> Walker<F> {
                 continue;
             }
             if declared > limit {
+                if let Some(probe) = more.as_deref_mut()
+                    && kind == CompressionKind::Zlib
+                {
+                    probe.reset(true);
+                }
                 self.issue(origin, offset, "movie exceeds remaining byte budget");
                 continue;
             }
-            // No inflation work is necessary to recognize split FWS/ZWS records.
-            if more
-                && match kind {
+            if let Some(probe) = more.as_deref_mut() {
+                let partial = match kind {
                     CompressionKind::None => input.len() < declared,
                     CompressionKind::Lzma => input[8..].first_chunk::<4>().is_none_or(|bytes| {
                         input.len() < (u32::from_le_bytes(*bytes) as usize).saturating_add(17)
                     }),
-                    CompressionKind::Zlib => false,
+                    CompressionKind::Zlib => {
+                        input.len() < limit && incomplete_cws(probe, &input[8..], declared - 8)
+                    }
+                };
+                if partial {
+                    self.report.attempts -= 1;
+                    return Ok(offset);
                 }
-            {
-                self.report.attempts -= 1;
-                return Ok(offset);
+                if kind == CompressionKind::Zlib {
+                    probe.reset(true);
+                }
             }
             // Charge failed as well as successful expansion attempts.
             self.report.charged_bytes += declared;
             let (child, used) = match SwfIndex::from_prefix(&input[..input.len().min(limit)], limit)
             {
                 Ok(movie) => movie,
-                Err(RffdError::Truncated { .. })
-                    if more && kind == CompressionKind::Zlib && input.len() < limit =>
-                {
-                    return Ok(offset);
-                }
                 Err(e) => {
                     self.issue(origin, offset, e);
                     continue;
