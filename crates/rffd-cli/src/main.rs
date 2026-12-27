@@ -312,9 +312,11 @@ fn cmd_disasm(
                     if act.action_data.is_empty() {
                         continue;
                     }
-                    let label = format!("avm1_button_{}_tag{}_action{act_idx}", btn.id, entry.index);
+                    let stem = format!("avm1_button_{}_tag{}_action{act_idx}", btn.id, entry.index);
+                    let trigger = rffd_core::avm1::format_button_action_trigger(act);
+                    let label = format!("{stem} [on {trigger}]");
                     let d = disassemble_avm1(act.action_data, swf_version, &label);
-                    outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
+                    outputs.push((format!("{stem}.pcode"), d.to_pcode_text(), d.error_count()));
                 }
             }
             Tag::PlaceObject(po) if include_avm1 => {
@@ -327,10 +329,12 @@ fn cmd_disasm(
                     if act.action_data.is_empty() {
                         continue;
                     }
-                    let label =
+                    let stem =
                         format!("avm1_clip_tag{}_depth{}_{act_idx}", entry.index, po.depth);
+                    let trigger = rffd_core::avm1::format_clip_action_trigger(act);
+                    let label = format!("{stem} [on {trigger}]");
                     let d = disassemble_avm1(act.action_data, swf_version, &label);
-                    outputs.push((format!("{label}.pcode"), d.to_pcode_text(), d.error_count()));
+                    outputs.push((format!("{stem}.pcode"), d.to_pcode_text(), d.error_count()));
                 }
             }
             Tag::DefineSprite(sprite) if include_avm1 => {
@@ -372,13 +376,15 @@ fn cmd_disasm(
                                 if act.action_data.is_empty() {
                                     continue;
                                 }
-                                let label = format!(
+                                let stem = format!(
                                     "avm1_sprite_{}_clip_tag{}_sub{sub_idx}_{act_idx}",
                                     sprite.id, entry.index
                                 );
+                                let trigger = rffd_core::avm1::format_clip_action_trigger(act);
+                                let label = format!("{stem} [on {trigger}]");
                                 let d = disassemble_avm1(act.action_data, swf_version, &label);
                                 outputs.push((
-                                    format!("{label}.pcode"),
+                                    format!("{stem}.pcode"),
                                     d.to_pcode_text(),
                                     d.error_count(),
                                 ));

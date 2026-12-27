@@ -267,3 +267,21 @@ fn format_catch_var(catch_var: &CatchVar<'_>) -> String {
         CatchVar::Register(reg) => format!("reg={reg}"),
     }
 }
+
+/// Format a `DefineButton2` action's trigger conditions and optional key press code.
+pub fn format_button_action_trigger(action: &swf::ButtonAction<'_>) -> String {
+    let flags = action.conditions - swf::ButtonActionCondition::KEY_PRESS;
+    match action.key_press() {
+        Some(key) if flags.is_empty() => format!("KEY_PRESS(key={key})"),
+        Some(key) => format!("{flags:?} | KEY_PRESS(key={key})"),
+        None => format!("{flags:?}"),
+    }
+}
+
+/// Format a `PlaceObject` clip action's event flags and optional key code.
+pub fn format_clip_action_trigger(action: &swf::ClipAction<'_>) -> String {
+    match action.key_code {
+        Some(key) => format!("{:?} key={key:?}", action.events),
+        None => format!("{:?}", action.events),
+    }
+}

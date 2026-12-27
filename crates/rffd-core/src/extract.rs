@@ -353,9 +353,11 @@ fn extract_single_tag(
                 if act.action_data.is_empty() {
                     continue;
                 }
-                let label = format!("button_{}_tag{tag_index}_action{act_idx}", btn.id);
+                let stem = format!("button_{}_tag{tag_index}_action{act_idx}", btn.id);
+                let trigger = crate::avm1::format_button_action_trigger(act);
+                let label = format!("{stem} [on {trigger}]");
                 let disasm = disassemble_avm1(act.action_data, swf_version, &label);
-                let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                let path = out_dir.join("scripts").join(format!("{stem}.pcode"));
                 fs::write(path, disasm.to_pcode_text())?;
                 outcome.scripts += 1;
             }
@@ -370,9 +372,11 @@ fn extract_single_tag(
                 if act.action_data.is_empty() {
                     continue;
                 }
-                let label = format!("clipaction_tag{tag_index}_depth{}_{act_idx}", po.depth);
+                let stem = format!("clipaction_tag{tag_index}_depth{}_{act_idx}", po.depth);
+                let trigger = crate::avm1::format_clip_action_trigger(act);
+                let label = format!("{stem} [on {trigger}]");
                 let disasm = disassemble_avm1(act.action_data, swf_version, &label);
-                let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                let path = out_dir.join("scripts").join(format!("{stem}.pcode"));
                 fs::write(path, disasm.to_pcode_text())?;
                 outcome.scripts += 1;
             }
@@ -412,12 +416,14 @@ fn extract_single_tag(
                             if act.action_data.is_empty() {
                                 continue;
                             }
-                            let label = format!(
+                            let stem = format!(
                                 "sprite_{}_clip_tag{tag_index}_sub{sub_idx}_{act_idx}",
                                 sprite.id
                             );
+                            let trigger = crate::avm1::format_clip_action_trigger(act);
+                            let label = format!("{stem} [on {trigger}]");
                             let disasm = disassemble_avm1(act.action_data, swf_version, &label);
-                            let path = out_dir.join("scripts").join(format!("{label}.pcode"));
+                            let path = out_dir.join("scripts").join(format!("{stem}.pcode"));
                             fs::write(path, disasm.to_pcode_text())?;
                             outcome.scripts += 1;
                         }
