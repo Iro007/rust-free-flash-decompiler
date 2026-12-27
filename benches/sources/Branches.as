@@ -78,5 +78,9 @@ package fixture {
         public function postfix(n:int):int {
             return n++ * 2 + n;
         }
+
+        public function numeric(value:*):* {
+            return ++value;
+        }
     }
 }

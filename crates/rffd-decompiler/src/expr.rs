@@ -170,7 +170,7 @@ pub(crate) fn binary(op: B, left: &Atom, right: &Atom) -> Atom {
     atom
 }
 
-fn unary(op: U, arg: &Atom) -> Atom {
+fn unary(op: U, arg: &Atom, input: &Type) -> Atom {
     match op {
         U::Not => {
             let mut result =
@@ -188,8 +188,15 @@ fn unary(op: U, arg: &Atom) -> Atom {
             } else {
                 "-"
             };
-            let text = format!("{} {token} 1", arg.in_context(13));
-            if matches!(op, U::DecrementInt | U::IncrementInt) {
+            let integer = matches!(op, U::DecrementInt | U::IncrementInt);
+            let operand = match input {
+                Type::Int | Type::Uint => arg.in_context(13),
+                _ if integer => format!("int({})", arg.text),
+                Type::Number => arg.in_context(13),
+                _ => format!("Number({})", arg.text),
+            };
+            let text = format!("{operand} {token} 1");
+            if integer {
                 Atom::expr(format!("int({text})"), MEMBER)
             } else {
                 Atom::expr(text, 13)
@@ -355,7 +362,7 @@ impl Bindings {
             O::Copy | O::Store(_) | O::Discard => get(0)?.clone(),
             O::Kill(_) => Atom::new("undefined"),
             O::Name(name) => Atom::new(name),
-            O::Unary(op) => unary(*op, get(0)?),
+            O::Unary(op) => unary(*op, get(0)?, input),
             O::Binary(op) => binary(*op, get(0)?, get(1)?),
             O::Cast(kind, ty) => {
                 let arg = get(0)?;

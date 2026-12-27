@@ -41,6 +41,20 @@ fn joins_loops_and_switches_use_structured_syntax() -> Result<()> {
 }
 
 #[test]
+fn increment_converts_dynamic_strings_before_adding() -> Result<()> {
+    assert_eq!(
+        source(&[0x2c, 3, 0x91, 0x48])?,
+        "return Number(\"n\") + 1;\n"
+    );
+    assert_eq!(
+        source(&[0x2c, 3, 0xc0, 0x48])?,
+        "return int(int(\"n\") + 1);\n"
+    );
+    assert_eq!(source(&[0xd1, 0x91, 0x48])?, "return n + 1;\n");
+    Ok(())
+}
+
+#[test]
 fn precedence_postfix_and_enumeration() -> Result<()> {
     let text = source(&[0xd1, 0x24, 2, 0xa0, 0x24, 3, 0xa2, 0x48])?;
     assert_eq!(text, "return (n + 2) * 3;\n");
