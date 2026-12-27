@@ -82,5 +82,18 @@ package fixture {
         public function numeric(value:*):* {
             return ++value;
         }
+
+        public function score(values:Array):int {
+            var points:int = 0;
+            for each (var item:String in values) {
+                switch (item) {
+                    case "first": points += 3; break;
+                    case "second": points += 2; break;
+                    default: points -= 1;
+                }
+                points += 10;
+            }
+            return points;
+        }
     }
 }

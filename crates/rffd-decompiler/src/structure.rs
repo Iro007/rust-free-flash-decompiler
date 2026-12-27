@@ -306,10 +306,14 @@ impl Writer<'_> {
                     id = next;
                 }
                 Exit::Switch { test, arms } => {
-                    if self.active_loop.is_some() {
-                        return Err(unsupported("switch inside loop"));
-                    }
                     let join = self.post.immediate[id.0];
+                    // A bare break inside a switch exits the switch, not its
+                    // enclosing loop. Only emit arms that rejoin inside it.
+                    if let Some((_, exit)) = self.active_loop
+                        && join.is_none_or(|next| self.post.dominates(next, exit))
+                    {
+                        return Err(unsupported("switch across loop exit"));
+                    }
                     self.line(depth, &format!("switch ({}) {{", test.text))?;
                     let mut groups = BTreeMap::<Id, Vec<Option<String>>>::new();
                     for (label, target) in arms {

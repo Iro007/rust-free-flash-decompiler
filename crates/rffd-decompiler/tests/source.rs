@@ -75,6 +75,18 @@ fn precedence_postfix_and_enumeration() -> Result<()> {
 }
 
 #[test]
+fn switch_arms_rejoin_inside_enumeration() -> Result<()> {
+    let text = source(&[
+        0x24, 0, 0xd6, 0x32, 1, 2, 0x12, 26, 0, 0, 0xd1, 0xd2, 0x23, 0x73, 0x1b, 15, 0, 0, 0, 8, 0,
+        0, 0x24, 1, 0xd7, 0x10, 3, 0, 0, 0x24, 2, 0xd7, 0x10, 0xdf, 255, 255, 0x47,
+    ])?;
+    for part in ["for each (", "switch (", "case 0:", "default:", "break;"] {
+        assert!(text.contains(part), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn returning_catch_leaves_normal_return_outside_try() {
     let data = abc(
         &[0xd1, 0x66, 5, 0x29, 0x24, 42, 0x48, 0x29, 0x24, 255, 0x48],
