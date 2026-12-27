@@ -49,6 +49,16 @@ package fixture {
             return visits;
         }
 
+        public function readOrFail(input:Object):int {
+            var result:int = 0;
+            try {
+                result = input.value;
+            } catch (failure:Error) {
+                return -1;
+            }
+            return result + 1;
+        }
+
         public function translate(s:String):int {
             switch (s) {
                 case "item": return 1;

@@ -61,6 +61,29 @@ fn precedence_postfix_and_enumeration() -> Result<()> {
 }
 
 #[test]
+fn returning_catch_leaves_normal_return_outside_try() {
+    let data = abc(
+        &[0xd1, 0x66, 5, 0x29, 0x24, 42, 0x48, 0x29, 0x24, 255, 0x48],
+        &[Exception {
+            from: 0,
+            to: 4,
+            target: 7,
+            ty: 6,
+            name: 7,
+        }],
+    );
+    let report = SourceOptions::default().decompile(&script(Vm::Avm2, &data));
+    assert_eq!(report.errors, 0, "{report:?}");
+    let text = &report.files[0].source;
+    let (_, catch) = text.split_once("catch (failure:Error)").unwrap_or_default();
+    let (handler, continuation) = catch.split_once('}').unwrap_or_default();
+    assert!(
+        handler.contains("return -1;") && continuation.contains("return 42;"),
+        "{text}"
+    );
+}
+
+#[test]
 fn method_signature_catch_and_limits_are_local() {
     let data = abc(
         &[0xd1, 3, 0x29, 0x24, 0, 0x48],

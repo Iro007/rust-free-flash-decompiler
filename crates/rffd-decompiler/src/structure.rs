@@ -530,12 +530,16 @@ impl Writer<'_> {
         }
         let mut join = continuation;
         for r in handlers {
-            while let Some(at) = join {
+            let mut candidate = join;
+            while let Some(at) = candidate {
                 self.budget.spend(1)?;
                 if self.post.dominates(at, r.handler) {
+                    join = Some(at);
                     break;
                 }
-                join = self.post.immediate[at.0];
+                // A handler that returns or throws independently does not
+                // constrain the normal continuation of the protected range.
+                candidate = self.post.immediate[at.0];
             }
         }
         if continuation != join

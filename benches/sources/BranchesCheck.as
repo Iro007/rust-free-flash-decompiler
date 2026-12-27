@@ -1,6 +1,7 @@
 import fixture.Branches;
 
 var subject:Branches = new Branches();
+print(subject.readOrFail({value: 41}), subject.readOrFail(null));
 print(subject.walk([6, 3, 7]), subject.walk([]));
 for each (var n:int in [-3, 0, 1, 3, 5, 8, 12, 30]) {
     print(n, subject.skip(n), subject.step(n), subject.postfix(n));
