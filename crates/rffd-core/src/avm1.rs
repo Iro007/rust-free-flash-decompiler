@@ -18,7 +18,11 @@ pub struct Avm1Disasm {
 impl Avm1Disasm {
     pub fn to_pcode_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "; === AVM1 '{}' ===", self.label);
+        let _ = writeln!(
+            out,
+            "; === AVM1 '{}' ===",
+            crate::avm2::sanitize_terminal_text(&self.label)
+        );
         for block in &self.blocks {
             out.push_str(&block.to_pcode_text());
             out.push('\n');

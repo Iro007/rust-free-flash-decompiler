@@ -24,31 +24,52 @@ pub struct MethodDisasm {
     pub error: Option<String>,
 }
 
+/// Escape ASCII/Unicode control characters (such as ANSI ESC `\x1b` or CR/LF)
+/// so untrusted SWF identifiers cannot inject terminal escape sequences.
+pub(crate) fn sanitize_terminal_text(input: &str) -> String {
+    if !input.chars().any(char::is_control) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 impl MethodDisasm {
-    /// Format this method's P-code into human-readable assembly text.
+    /// Format this method's P-code into human-readable, terminal-safe assembly text.
     pub fn to_pcode_text(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(
             out,
             "; method #{} {} (max_stack={}, locals={})",
-            self.method_index, self.name, self.max_stack, self.local_count
+            self.method_index,
+            sanitize_terminal_text(&self.name),
+            self.max_stack,
+            self.local_count
         );
         for ins in &self.instructions {
+            let mnem = sanitize_terminal_text(&ins.mnemonic);
             if ins.operands.is_empty() {
-                let _ = writeln!(out, "  {:04x}: {}", ins.offset, ins.mnemonic);
+                let _ = writeln!(out, "  {:04x}: {}", ins.offset, mnem);
             } else {
-                let _ = writeln!(
-                    out,
-                    "  {:04x}: {} {}",
-                    ins.offset, ins.mnemonic, ins.operands
-                );
+                let ops = sanitize_terminal_text(&ins.operands);
+                let _ = writeln!(out, "  {:04x}: {} {}", ins.offset, mnem, ops);
             }
         }
         if let Some(err) = &self.error {
             let _ = writeln!(
                 out,
                 "  ; [rffd-error] method #{} fault isolated: {}",
-                self.method_index, err
+                self.method_index,
+                sanitize_terminal_text(err)
             );
         }
         out
@@ -74,14 +95,18 @@ impl AbcDisasm {
         let _ = writeln!(
             out,
             "; === AVM2 ABC '{}' (v{}.{}, classes={}, methods={}) ===",
-            self.tag_name,
+            sanitize_terminal_text(&self.tag_name),
             self.major_version,
             self.minor_version,
             self.class_count,
             self.method_count
         );
         if let Some(err) = &self.header_error {
-            let _ = writeln!(out, "; [rffd-error] ABC structure fault: {err}");
+            let _ = writeln!(
+                out,
+                "; [rffd-error] ABC structure fault: {}",
+                sanitize_terminal_text(err)
+            );
         }
         for method in &self.methods {
             out.push_str(&method.to_pcode_text());
