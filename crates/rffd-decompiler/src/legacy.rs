@@ -106,34 +106,97 @@ pub fn lift_avm1(
         scope_limit: 0,
         regions: vec![],
     };
-    let inherited = block
-        .pool
-        .and_then(|(id, i)| blocks.get(id)?.ops.get(i))
-        .and_then(|op| {
-            if let A::ConstantPool(pool) = &op.action {
-                Some(pool.strings.as_slice())
-            } else {
-                None
-            }
-        });
-    // Translation uses reverse postorder; resolve constant pools in byte order first.
-    let mut pool = inherited.unwrap_or_default();
-    let mut pools = Vec::with_capacity(block.ops.len());
-    for op in &block.ops {
-        if let A::ConstantPool(constants) = &op.action {
-            pool = &constants.strings;
+    let mut parents = Vec::new();
+    let mut parent = block.parent;
+    while let Some((id, at)) = parent {
+        let enclosing = blocks.get(id).ok_or_else(|| invalid("missing parent"))?;
+        parents.push((enclosing, at));
+        if parents.len() > 129 {
+            return Err(DecompileError::Limit("constant pool ancestry"));
         }
-        pools.push(pool);
+        parent = enclosing.parent;
     }
+    let mut inherited = PoolRef::Empty;
+    for (enclosing, at) in parents.into_iter().rev() {
+        let outer = Layout::avm1(enclosing, budget)?;
+        inherited = *pool_flow(enclosing, &outer, inherited, budget)?
+            .get(at)
+            .ok_or_else(|| invalid("missing parent instruction"))?;
+    }
+    let pools = pool_flow(block, &layout, inherited, budget)?;
     ssa::build(layout, method, budget, |frame, range, edges| {
         for i in range {
             let op = &block.ops[i];
             frame.offset = op.offset;
             frame.budget.spend(1)?;
-            translate(frame, op, version, pools[i], edges)?;
+            let pool = match pools[i] {
+                PoolRef::At(id, at) => match blocks
+                    .get(id)
+                    .and_then(|b| b.ops.get(at))
+                    .map(|o| &o.action)
+                {
+                    Some(A::ConstantPool(pool)) => pool.strings.as_slice(),
+                    _ => return Err(invalid("invalid constant pool reference")),
+                },
+                PoolRef::Ambiguous
+                    if matches!(&op.action, A::Push(p)
+                    if p.values.iter().any(|v| matches!(v, Value::ConstantPool(_)))) =>
+                {
+                    return Err(DecompileError::Unsupported(format!(
+                        "path-dependent AVM1 constant at 0x{:x}",
+                        op.offset
+                    )));
+                }
+                _ => &[],
+            };
+            translate(frame, op, version, pool, edges)?;
         }
         Ok(())
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolRef {
+    Unreachable,
+    Empty,
+    At(usize, usize),
+    Ambiguous,
+}
+
+fn pool_flow(
+    block: &ActionBlock<'_>,
+    layout: &Layout,
+    initial: PoolRef,
+    budget: &mut Budget,
+) -> Result<Vec<PoolRef>> {
+    let mut entries = vec![PoolRef::Unreachable; layout.cfg.blocks.len()];
+    let mut pools = vec![PoolRef::Unreachable; block.ops.len()];
+    let mut pending = vec![layout.cfg.entry];
+    entries[layout.cfg.entry.0] = initial;
+    while let Some(id) = pending.pop() {
+        let mut pool = entries[id.0];
+        let range = layout.ranges[id.0].clone();
+        budget.spend(range.len() + layout.cfg.blocks[id.0].successors.len())?;
+        for i in range {
+            if matches!(block.ops[i].action, A::ConstantPool(_)) {
+                pool = PoolRef::At(block.id, i);
+            }
+            pools[i] = pool;
+        }
+        for (target, _) in layout.cfg.blocks[id.0].normal_edges() {
+            let previous = &mut entries[target.0];
+            if *previous == pool || *previous == PoolRef::Ambiguous {
+                continue;
+            }
+            *previous = if *previous == PoolRef::Unreachable {
+                pool
+            } else {
+                PoolRef::Ambiguous
+            };
+            pending.push(target);
+        }
+    }
+    Ok(pools)
 }
 
 fn intrinsic(f: &mut Frame<'_>, name: &str, argc: usize, ty: Type) -> Result<()> {

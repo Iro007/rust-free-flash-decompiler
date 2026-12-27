@@ -253,6 +253,31 @@ fn property_search_keeps_name_mode_and_runtime_operands() -> Result<()> {
 }
 
 #[test]
+fn skipped_pool_cannot_shadow_reaching_constants_in_parent_or_child() -> Result<()> {
+    let bytes = [
+        0x88, 4, 0, 1, 0, b'a', 0, 0x99, 2, 0, 7, 0, 0x88, 4, 0, 1, 0, b'b', 0, 0x96, 2, 0, 8, 0,
+        0x26, 0x9b, 6, 0, b'f', 0, 0, 0, 6, 0, 0x96, 2, 0, 8, 0, 0x3e, 0,
+    ];
+    let blocks = action_blocks(&bytes, 8, "root");
+    for index in 0..2 {
+        let ir = lift_avm1(&blocks, index, 8, &mut Budget::default())?;
+        assert!(ir.instructions().any(|i| matches!(i, I::Def {expr, ..}
+            if expr.op == Operation::Const(rffd_decompiler::Literal::String("a".into())))));
+    }
+    let mut ambiguous = bytes.to_vec();
+    ambiguous[7] = 0x9d;
+    ambiguous.splice(7..7, [0x96, 2, 0, 5, 1]);
+    let blocks = action_blocks(&ambiguous, 8, "root");
+    for index in 0..2 {
+        assert!(
+            matches!(lift_avm1(&blocks, index, 8, &mut Budget::default()),
+            Err(DecompileError::Unsupported(s)) if s.contains("path-dependent"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn drag_bounds_keep_minimum_then_maximum_coordinates() -> Result<()> {
     let mut bytes = vec![0x96, 27, 0];
     for value in [10, 20, 30, 40] {
