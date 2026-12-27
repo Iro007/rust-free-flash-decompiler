@@ -1,0 +1,15 @@
+[package]
+name = "rffd-decompiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IR, CFG, and SSA decompiler interfaces for AVM2 and AVM1"
+
+[dependencies]
+rffd-core = { path = "../rffd-core" }
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

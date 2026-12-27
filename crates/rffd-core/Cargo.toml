@@ -1,0 +1,21 @@
+[package]
+name = "rffd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Low-memory lazy/streaming SWF engine, parallel extractor, and AVM1/AVM2 disassembler"
+
+[dependencies]
+swf.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+flate2.workspace = true
+lzma-rs.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

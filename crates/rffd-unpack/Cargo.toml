@@ -1,0 +1,18 @@
+[package]
+name = "rffd-unpack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Static and plugin-based SWF unpacker and nested SWF detector"
+
+[dependencies]
+rffd-core = { path = "../rffd-core" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+swf.workspace = true
+
+[lints]
+workspace = true
