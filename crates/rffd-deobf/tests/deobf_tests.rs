@@ -202,6 +202,31 @@ fn simplify_actions(
 }
 
 #[test]
+fn typeof_null_depends_on_the_vm() -> Result {
+    assert_eq!(
+        simplify_actions(&[0x96, 1, 0, 2, 0x44, 0x26, 0], 7)?,
+        "trace(\"null\");\n"
+    );
+    let mut ir = method(vec![block(
+        0,
+        vec![
+            def(0, O::Const(L::Null), &[]),
+            def(1, O::Unary(rffd_decompiler::Unary::TypeOf), &[0]),
+            ret(1),
+        ],
+        &[],
+    )]);
+    DeobfPipeline::default().run(&mut ir)?;
+    assert!(
+        ActionScript::default()
+            .decompile(&ir)?
+            .source
+            .contains("return \"object\";")
+    );
+    Ok(())
+}
+
+#[test]
 fn string_zero_is_false_before_swf_seven() -> Result {
     let actions = [
         0x96, 3, 0, 0, b'0', 0, 0x9d, 2, 0, 7, 0, 0x96, 3, 0, 0, b'F', 0, 0x26, 0x96, 3, 0, 0,

@@ -181,7 +181,9 @@ fn unary(op: U, arg: &Atom, input: &Type) -> Atom {
         U::Neg => Atom::expr(format!("-{}", arg.in_context(PREFIX + 1)), PREFIX),
         U::NegInt => Atom::expr(format!("int(-{})", arg.in_context(PREFIX + 1)), MEMBER),
         U::BitNot => Atom::expr(format!("~{}", arg.in_context(PREFIX)), PREFIX),
-        U::TypeOf => Atom::expr(format!("typeof {}", arg.in_context(PREFIX)), PREFIX),
+        U::TypeOf | U::Avm1TypeOf => {
+            Atom::expr(format!("typeof {}", arg.in_context(PREFIX)), PREFIX)
+        }
         U::Increment | U::IncrementInt | U::Decrement | U::DecrementInt => {
             let token = if matches!(op, U::Increment | U::IncrementInt) {
                 "+"

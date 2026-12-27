@@ -1,7 +1,7 @@
 use crate::PassStats;
 use rffd_decompiler::{
     BlockId as Id, Budget, EdgeKind as Edge, IrInstruction as I, Literal, Location, MethodIr,
-    Operation as Op, Result, SsaValue, simplify_phis,
+    Operation as Op, Result, SsaValue, Unary, simplify_phis,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -187,7 +187,7 @@ fn removable(ins: &I) -> bool {
                 | Op::Kill(_)
                 | Op::Scope
                 | Op::OuterScope(_)
-                | Op::Unary(rffd_decompiler::Unary::Not | rffd_decompiler::Unary::TypeOf)
+                | Op::Unary(Unary::Not | Unary::TypeOf | Unary::Avm1TypeOf)
                 | Op::Binary(rffd_decompiler::Binary::StrictEq | rffd_decompiler::Binary::StrictNe)
         ),
         _ => false,

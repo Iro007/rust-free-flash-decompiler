@@ -162,6 +162,7 @@ pub enum Unary {
     Not,
     BitNot,
     TypeOf,
+    Avm1TypeOf,
     Increment,
     Decrement,
     IncrementInt,

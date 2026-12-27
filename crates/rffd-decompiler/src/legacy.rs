@@ -506,7 +506,7 @@ fn translate(
                     v = condition(f, version, v)?;
                     (U::Not, Type::Boolean)
                 }
-                _ => (U::TypeOf, Type::String),
+                _ => (U::Avm1TypeOf, Type::String),
             };
             f.value(O::Unary(unary), vec![v], ty)?;
         }

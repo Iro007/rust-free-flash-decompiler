@@ -35,9 +35,10 @@ fn unary(op: U, arg: &L) -> Option<L> {
         U::Decrement => L::Number(number(arg)? - 1.),
         U::IncrementInt => L::Int(integer(arg)?.wrapping_add(1)),
         U::DecrementInt => L::Int(integer(arg)?.wrapping_sub(1)),
-        U::TypeOf => L::String(
+        U::TypeOf | U::Avm1TypeOf => L::String(
             match arg {
                 L::Undefined => "undefined",
+                L::Null if op == U::Avm1TypeOf => "null",
                 L::Null => "object",
                 L::Bool(_) => "boolean",
                 L::String(_) => "string",
